@@ -14,11 +14,13 @@
 
 ## Overview
 
-VOGL is an experimental Vulkan Installable Client Driver (ICD) that aims to translate Vulkan API operations into OpenGL commands.
+VulkBridge is an experimental Vulkan Installable Client Driver (ICD) that aims to translate Vulkan API operations into OpenGL commands.
+
+The project was originally called VOGL, but it turned out that Valve already had something with the exact same name. To avoid future confusion, the project was renamed; however, "VOGL" still appears throughout the codebase, as changing every instance of "VOGL" to "VulkBridge" would be a difficult task.
 
 The project's long-term goal is to make it possible to run Vulkan applications on Linux systems where native Vulkan support is unavailable or incomplete, by using an existing OpenGL implementation as the rendering backend.
 
-VOGL is currently a research and development project. It is not a complete Vulkan implementation and should not be expected to run arbitrary Vulkan applications or games.
+VulkBridge is currently a research and development project. It is not a complete Vulkan implementation and should not be expected to run arbitrary Vulkan applications or games.
 
 ## Project Goals
 
@@ -118,8 +120,8 @@ sudo pacman -S --needed \
 ### Clone the repository
 
 ```bash
-git clone https://github.com/Umarochka/VOGL.git
-cd VOGL
+git clone https://github.com/Umarochka/VulkBridge.git
+cd VulkBridge
 ```
 
 ### Configure and build
@@ -153,7 +155,7 @@ These variables are intended for development and diagnostic testing. They do not
 
 ## Limitations
 
-VOGL is an early-stage experimental project.
+VulkBridge is an early-stage experimental project.
 
 Known areas requiring further development include:
 
@@ -185,14 +187,14 @@ Please use GitHub Issues for bug reports and feature requests.
 
 ## License
 
-VOGL is distributed under the **PolyForm Noncommercial License 1.0.0**.
+VulkBridge is distributed under the **PolyForm Noncommercial License 1.0.0**.
 
 You may use, study, modify, and redistribute the project under the conditions of the license.
 
 Commercial use is not permitted without separate authorization from the copyright holder.
 
 Copyright (c) 2026 Umarochka  
-Original repository: https://github.com/Umarochka/VOGL
+Original repository: https://github.com/Umarochka/VulkBridge
 
 See the [LICENSE](LICENSE) file for the complete terms.
 
@@ -202,7 +204,9 @@ See the [LICENSE](LICENSE) file for the complete terms.
 
 ## О проекте
 
-VOGL — экспериментальный Vulkan Installable Client Driver (ICD), предназначенный для трансляции операций Vulkan API в команды OpenGL.
+VulkBridge — экспериментальный Vulkan Installable Client Driver (ICD), предназначенный для трансляции операций Vulkan API в команды OpenGL.
+
+Изначально проект назывался VOGL, но потом оказалось что у Valve есть точно такое же название, и чтобы не путать их в будущем проект был переименован, но в коде до сих пор пишется VOGL, так как изменить в каждом файле VOGL на VulkBridge тяжело
 
 Долгосрочная цель проекта — дать возможность запускать Vulkan-приложения в Linux-системах, где нативная поддержка Vulkan отсутствует или ограничена, используя существующую реализацию OpenGL в качестве графического бэкенда.
 
@@ -244,7 +248,7 @@ VOGL — экспериментальный Vulkan Installable Client Driver (IC
        Видеокарта
 ```
 
-VOGL выступает промежуточным слоем между Vulkan-приложением и системной реализацией OpenGL.
+VulkBridge выступает промежуточным слоем между Vulkan-приложением и системной реализацией OpenGL.
 
 ## Текущее состояние разработки
 
@@ -304,8 +308,8 @@ sudo pacman -S --needed \
 ### Клонирование репозитория
 
 ```bash
-git clone https://github.com/Umarochka/VOGL.git
-cd VOGL
+git clone https://github.com/Umarochka/VulkBridge.git
+cd VulkBridge
 ```
 
 ### Конфигурация и сборка
@@ -339,7 +343,7 @@ export NODEVICE_SELECT=1
 
 ## Известные ограничения
 
-VOGL находится на ранней стадии экспериментальной разработки.
+VulkBridge находится на ранней стадии экспериментальной разработки.
 
 Основные направления дальнейшей работы:
 
@@ -377,13 +381,13 @@ OpenGL и Vulkan используют разные модели выполнен
 
 ## Лицензия
 
-VOGL распространяется под лицензией **PolyForm Noncommercial License 1.0.0**.
+VulkBridge распространяется под лицензией **PolyForm Noncommercial License 1.0.0**.
 
 Разрешается использовать, изучать, изменять и распространять проект в соответствии с условиями лицензии.
 
 Коммерческое использование без отдельного разрешения правообладателя не допускается.
 
 Copyright (c) 2026 Umarochka  
-Оригинальный репозиторий: https://github.com/Umarochka/VOGL
+Оригинальный репозиторий: https://github.com/Umarochka/VulkBridge
 
 Полный текст условий находится в файле [LICENSE](LICENSE).
