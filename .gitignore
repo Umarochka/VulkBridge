@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+__pycache__/
+*.pyc
+
+# Backups and checkpoints
+*.backup_*
+backup_*
+checkpoint_*
+*.tar.gz
+
+# Local development data
+compatdata/
+steamapps/
