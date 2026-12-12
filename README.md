@@ -1,4 +1,4 @@
-# VOGL — Vulkan-to-OpenGL ICD
+# VulkBridge — Vulkan-to-OpenGL ICD
 
 **An experimental Vulkan-to-OpenGL translation layer for Linux.**
 
@@ -40,7 +40,7 @@ Vulkan Application
    Vulkan Loader
         |
         v
-    VOGL ICD
+    VulkBridge ICD
         |
         v
  Vulkan-to-OpenGL
@@ -56,11 +56,11 @@ Vulkan Application
       GPU
 ```
 
-VOGL acts as an intermediate layer between Vulkan applications and the system's OpenGL implementation.
+VulkBridge acts as an intermediate layer between Vulkan applications and the system's OpenGL implementation.
 
 ## Development Status
 
-VOGL is under active development. The following capabilities have been implemented or investigated to varying degrees:
+VulkBridge is under active development. The following capabilities have been implemented or investigated to varying degrees:
 
 - Vulkan loader integration and ICD interface negotiation.
 - Vulkan instance and physical-device initialization.
@@ -87,7 +87,7 @@ The project has been tested on:
 | Build system | CMake |
 | Compiler | GCC |
 
-The Vulkan loader successfully negotiates the ICD interface, and VOGL can create an OpenGL 4.6 context on the tested hardware.
+The Vulkan loader successfully negotiates the ICD interface, and VulkBridge can create an OpenGL 4.6 context on the tested hardware.
 
 Basic loader and rendering tests have passed.
 
