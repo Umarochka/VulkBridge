@@ -4,8 +4,8 @@
 
 [English](#english) | [Русский](#русский)
 
-**Repository:** https://github.com/Umarochka/VOGL  
-**License:** [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)  
+**Repository:** https://github.com/Umarochka/VulkBridge
+**License:** [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
 **Status:** Experimental / Early Development
 
 ---
@@ -193,7 +193,7 @@ You may use, study, modify, and redistribute the project under the conditions of
 
 Commercial use is not permitted without separate authorization from the copyright holder.
 
-Copyright (c) 2026 Umarochka  
+Copyright (c) 2026 Umarochka
 Original repository: https://github.com/Umarochka/VulkBridge
 
 See the [LICENSE](LICENSE) file for the complete terms.
@@ -210,7 +210,7 @@ VulkBridge — экспериментальный Vulkan Installable Client Driv
 
 Долгосрочная цель проекта — дать возможность запускать Vulkan-приложения в Linux-системах, где нативная поддержка Vulkan отсутствует или ограничена, используя существующую реализацию OpenGL в качестве графического бэкенда.
 
-На данный момент VOGL является исследовательским проектом на ранней стадии разработки. Это не полноценная реализация Vulkan, поэтому запуск произвольных Vulkan-приложений и игр пока не гарантируется.
+На данный момент VulkBridge является исследовательским проектом на ранней стадии разработки. Это не полноценная реализация Vulkan, поэтому запуск произвольных Vulkan-приложений и игр пока не гарантируется.
 
 ## Цели проекта
 
@@ -277,7 +277,7 @@ VulkBridge выступает промежуточным слоем между V
 | Система сборки | CMake |
 | Компилятор | GCC |
 
-На проверенном оборудовании Vulkan Loader успешно согласует интерфейс ICD, а VOGL способен создать контекст OpenGL 4.6.
+На проверенном оборудовании Vulkan Loader успешно согласует интерфейс ICD, а VulkBridge способен создать контекст OpenGL 4.6.
 
 Базовые тесты загрузчика и рендеринга пройдены.
 
@@ -387,7 +387,7 @@ VulkBridge распространяется под лицензией **PolyForm
 
 Коммерческое использование без отдельного разрешения правообладателя не допускается.
 
-Copyright (c) 2026 Umarochka  
+Copyright (c) 2026 Umarochka
 Оригинальный репозиторий: https://github.com/Umarochka/VulkBridge
 
 Полный текст условий находится в файле [LICENSE](LICENSE).
