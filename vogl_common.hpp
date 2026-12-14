@@ -60,6 +60,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 #include <pthread.h>
@@ -67,7 +68,7 @@
 #define VOGL_EXPORT __attribute__((visibility("default")))
 
 #define VOGL_DRIVER_VERSION VK_MAKE_VERSION(0, 2, 0)
-#define VOGL_API_VERSION    VK_API_VERSION_1_0
+#define VOGL_API_VERSION    VK_API_VERSION_1_1
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Логирование (logger.cpp)

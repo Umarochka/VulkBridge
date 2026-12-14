@@ -6,8 +6,12 @@
 //   vk_icdGetInstanceProcAddr
 //   vk_icdGetPhysicalDeviceProcAddr
 //
-// vkCreate*SurfaceKHR / vkDestroySurfaceKHR мы НЕ экспортируем: поверхности
-// создаёт сам loader (VkIcdSurface*), см. wsi.cpp.
+// Поверхности: по умолчанию vkCreateXlibSurfaceKHR / vkDestroySurfaceKHR
+// экспортируются из ICD (как в Mesa): loader хранит наш handle в
+// VkIcdSurface::real_icd_surfaces[] и передаёт его обратно. При
+// VOGL_WSI_LOADER_SURFACES=1 мы их НЕ отдаём — поверхности создаёт сам loader
+// (в ICD приходит указатель на VkIcdSurfaceXlib/Xcb). Оба режима разбирает
+// wsi.cpp; переключатель нужен для бисекции проблем с loader-ом.
 //
 // Каждая функция объявляется через VOGL_DECL (тип берётся из PFN_vk*), поэтому
 // несовпадение сигнатуры с Vulkan обнаруживается компилятором/линкером.
@@ -31,6 +35,13 @@
     X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
     X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
     X(GetPhysicalDeviceXlibPresentationSupportKHR) \
+    X(EnumeratePhysicalDeviceGroups) \
+    X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties2) \
+    X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceQueueFamilyProperties2) \
+    X(GetPhysicalDeviceMemoryProperties2) X(GetPhysicalDeviceSparseImageFormatProperties2) \
+    X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceExternalFenceProperties) \
+    X(GetPhysicalDeviceExternalSemaphoreProperties) \
+    X(GetPhysicalDeviceSurfaceCapabilities2KHR) X(GetPhysicalDeviceSurfaceFormats2KHR) \
     X(CreateDevice) X(GetDeviceProcAddr)
 
 #define VOGL_DEVICE_FUNCTIONS(X) \
@@ -65,7 +76,54 @@
     X(CreateFence) X(DestroyFence) X(ResetFences) X(GetFenceStatus) X(WaitForFences) \
     X(CreateSemaphore) X(DestroySemaphore) X(CreateEvent) X(DestroyEvent) X(GetEventStatus) X(SetEvent) X(ResetEvent) \
     X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) \
-    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)
+    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR) \
+    X(AcquireNextImage2KHR) \
+    X(BindBufferMemory2) X(BindImageMemory2) X(GetBufferMemoryRequirements2) X(GetImageMemoryRequirements2) \
+    X(GetImageSparseMemoryRequirements2) X(TrimCommandPool) X(GetDeviceQueue2) X(GetDescriptorSetLayoutSupport) \
+    X(CreateSamplerYcbcrConversion) X(DestroySamplerYcbcrConversion) X(GetDeviceGroupPeerMemoryFeatures) \
+    X(CmdSetDeviceMask) X(CmdDispatchBase) \
+    X(CreateDescriptorUpdateTemplate) X(DestroyDescriptorUpdateTemplate) X(UpdateDescriptorSetWithTemplate)
+
+// KHR-имена, указывающие на ту же реализацию, что и функция ядра 1.1.
+#define VOGL_PHYSDEV_ALIASES(A) \
+    A(GetPhysicalDeviceExternalBufferPropertiesKHR, GetPhysicalDeviceExternalBufferProperties) \
+    A(GetPhysicalDeviceExternalFencePropertiesKHR, GetPhysicalDeviceExternalFenceProperties) \
+    A(GetPhysicalDeviceExternalSemaphorePropertiesKHR, GetPhysicalDeviceExternalSemaphoreProperties)
+#define VOGL_INSTANCE_ALIASES(A) \
+    A(EnumeratePhysicalDeviceGroupsKHR, EnumeratePhysicalDeviceGroups)
+#define VOGL_DEVICE_ALIASES(A) \
+    A(BindBufferMemory2KHR, BindBufferMemory2) A(BindImageMemory2KHR, BindImageMemory2) \
+    A(GetBufferMemoryRequirements2KHR, GetBufferMemoryRequirements2) \
+    A(GetImageMemoryRequirements2KHR, GetImageMemoryRequirements2) \
+    A(GetImageSparseMemoryRequirements2KHR, GetImageSparseMemoryRequirements2) \
+    A(TrimCommandPoolKHR, TrimCommandPool) A(GetDescriptorSetLayoutSupportKHR, GetDescriptorSetLayoutSupport) \
+    A(CreateSamplerYcbcrConversionKHR, CreateSamplerYcbcrConversion) \
+    A(DestroySamplerYcbcrConversionKHR, DestroySamplerYcbcrConversion) \
+    A(GetDeviceGroupPeerMemoryFeaturesKHR, GetDeviceGroupPeerMemoryFeatures) \
+    A(CmdSetDeviceMaskKHR, CmdSetDeviceMask) A(CmdDispatchBaseKHR, CmdDispatchBase) \
+    A(CreateDescriptorUpdateTemplateKHR, CreateDescriptorUpdateTemplate) \
+    A(DestroyDescriptorUpdateTemplateKHR, DestroyDescriptorUpdateTemplate) \
+    A(UpdateDescriptorSetWithTemplateKHR, UpdateDescriptorSetWithTemplate)
+
+// Функции physical-device уровня (первый параметр — VkPhysicalDevice).
+// Только их vk_icdGetPhysicalDeviceProcAddr имеет право отдавать loader-у.
+#define VOGL_PHYSDEV_FUNCTIONS(X) \
+    X(EnumerateDeviceExtensionProperties) X(EnumerateDeviceLayerProperties) \
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceQueueFamilyProperties) \
+    X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceFormatProperties) \
+    X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceSparseImageFormatProperties) \
+    X(GetPhysicalDeviceProperties2KHR) X(GetPhysicalDeviceFeatures2KHR) X(GetPhysicalDeviceFormatProperties2KHR) \
+    X(GetPhysicalDeviceImageFormatProperties2KHR) X(GetPhysicalDeviceQueueFamilyProperties2KHR) \
+    X(GetPhysicalDeviceMemoryProperties2KHR) X(GetPhysicalDeviceSparseImageFormatProperties2KHR) \
+    X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
+    X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
+    X(GetPhysicalDeviceXlibPresentationSupportKHR) X(CreateDevice) \
+    X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties2) \
+    X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceQueueFamilyProperties2) \
+    X(GetPhysicalDeviceMemoryProperties2) X(GetPhysicalDeviceSparseImageFormatProperties2) \
+    X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceExternalFenceProperties) \
+    X(GetPhysicalDeviceExternalSemaphoreProperties) \
+    X(GetPhysicalDeviceSurfaceCapabilities2KHR) X(GetPhysicalDeviceSurfaceFormats2KHR)
 
 #define VOGL_DECLARE(n) VOGL_DECL(n);
 VOGL_INSTANCE_FUNCTIONS(VOGL_DECLARE)
@@ -86,6 +144,10 @@ const FnMap& instance_map() {
 #define ADD(n) r.emplace("vk" #n, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##n));
         VOGL_INSTANCE_FUNCTIONS(ADD)
 #undef ADD
+#define ALIAS(a, t) r.emplace("vk" #a, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##t));
+        VOGL_INSTANCE_ALIASES(ALIAS)
+        VOGL_PHYSDEV_ALIASES(ALIAS)
+#undef ALIAS
         r.emplace("vkGetPhysicalDeviceXcbPresentationSupportKHR",
                   reinterpret_cast<PFN_vkVoidFunction>(&vogl_GetPhysicalDeviceXcbPresentationSupportKHR));
         return r;
@@ -99,6 +161,9 @@ const FnMap& device_map() {
 #define ADD(n) r.emplace("vk" #n, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##n));
         VOGL_DEVICE_FUNCTIONS(ADD)
 #undef ADD
+#define ALIAS(a, t) r.emplace("vk" #a, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##t));
+        VOGL_DEVICE_ALIASES(ALIAS)
+#undef ALIAS
         r.emplace("vkGetDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(&vogl_GetDeviceProcAddr));
         return r;
     }();
@@ -108,6 +173,34 @@ const FnMap& device_map() {
 PFN_vkVoidFunction lookup(const FnMap& m, const char* name) {
     auto it = m.find(name);
     return it == m.end() ? nullptr : it->second;
+}
+
+bool is_physdev_function(const char* n) {
+    static const std::unordered_set<std::string_view> names = [] {
+        std::unordered_set<std::string_view> r;
+#define ADD(x) r.insert("vk" #x);
+        VOGL_PHYSDEV_FUNCTIONS(ADD)
+#undef ADD
+#define ALIAS(a, t) r.insert("vk" #a);
+        VOGL_PHYSDEV_ALIASES(ALIAS)
+#undef ALIAS
+        r.insert("vkGetPhysicalDeviceXcbPresentationSupportKHR");
+        return r;
+    }();
+    return names.count(n) != 0;
+}
+
+// VOGL_WSI_LOADER_SURFACES=1: не экспортировать vkCreateXlibSurfaceKHR/vkDestroySurfaceKHR.
+bool loader_owned_surfaces() {
+    static const bool v = [] {
+        const char* e = std::getenv("VOGL_WSI_LOADER_SURFACES");
+        return e && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+bool is_icd_surface_function(const char* n) {
+    return !std::strcmp(n, "vkCreateXlibSurfaceKHR") || !std::strcmp(n, "vkDestroySurfaceKHR");
 }
 
 bool is_global_function(const char* n) {
@@ -144,26 +237,23 @@ extern "C" VOGL_EXPORT PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance i
     if (!instance) {
         fn = is_global_function(pName) ? lookup(instance_map(), pName) : nullptr;
     } else {
+        if (loader_owned_surfaces() && is_icd_surface_function(pName)) {
+            vogl_log_debug("vkGetInstanceProcAddr(%s): скрыто (VOGL_WSI_LOADER_SURFACES=1)", pName);
+            return nullptr;
+        }
         fn = lookup(instance_map(), pName);
         if (!fn) fn = lookup(device_map(), pName);
-    }
-    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
-        std::fprintf(stderr, "[VOGL DISPATCH] GetInstanceProcAddr instance=%p name=%s result=%p\\n",
-                     reinterpret_cast<void*>(instance), pName,
-                     reinterpret_cast<void*>(fn));
     }
     if (!fn) vogl_log_debug("vkGetInstanceProcAddr(%s): не реализовано", pName);
     return fn;
 }
 
-extern "C" VOGL_EXPORT PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
-    if (!pName) return nullptr;
-    PFN_vkVoidFunction fn = lookup(instance_map(), pName);
-    std::fprintf(stderr,
-        "[VOGL PHYS-PROC] instance=%p name=%s result=%p\\n",
-        reinterpret_cast<void*>(instance), pName,
-        reinterpret_cast<void*>(fn));
-    return fn;
+// Loader вызывает её для функций physical-device уровня, которых он сам не знает
+// (расширения). Отдаём ТОЛЬКО такие функции: instance/device-функции здесь
+// возвращать нельзя.
+extern "C" VOGL_EXPORT PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char* pName) {
+    if (!pName || !is_physdev_function(pName)) return nullptr;
+    return lookup(instance_map(), pName);
 }
 
 // Некоторые загрузчики/инструменты ищут vkGetInstanceProcAddr напрямую.

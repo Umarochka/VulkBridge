@@ -5,6 +5,7 @@
 
 #include "gl_context.hpp"
 #include "formats.hpp"
+#include "vulkan11.hpp"
 #include <unordered_set>
 #include <unistd.h>
 
@@ -445,57 +446,55 @@ void VKAPI_CALL vogl_GetPhysicalDeviceSparseImageFormatProperties(
 }
 
 // ── VK_KHR_get_physical_device_properties2 ──────────────────────────────
+// KHR-имена совпадают по типам с функциями ядра 1.1 и делегируют им
+// (реализация с обработкой pNext-цепочек — в vulkan11.cpp).
+
+VOGL_DECL(GetPhysicalDeviceProperties2);
+VOGL_DECL(GetPhysicalDeviceFeatures2);
+VOGL_DECL(GetPhysicalDeviceFormatProperties2);
+VOGL_DECL(GetPhysicalDeviceImageFormatProperties2);
+VOGL_DECL(GetPhysicalDeviceQueueFamilyProperties2);
+VOGL_DECL(GetPhysicalDeviceMemoryProperties2);
+VOGL_DECL(GetPhysicalDeviceSparseImageFormatProperties2);
 
 void VKAPI_CALL vogl_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice d, VkPhysicalDeviceProperties2KHR* p) {
-    vogl_log_call(__func__);
-    if (d && p) p->properties = phys_of(d)->properties;
+    vogl_GetPhysicalDeviceProperties2(d, p);
 }
 
 void VKAPI_CALL vogl_GetPhysicalDeviceFeatures2KHR(VkPhysicalDevice d, VkPhysicalDeviceFeatures2KHR* p) {
-    vogl_log_call(__func__);
-    if (d && p) p->features = phys_of(d)->features;
+    vogl_GetPhysicalDeviceFeatures2(d, p);
 }
 
 void VKAPI_CALL vogl_GetPhysicalDeviceFormatProperties2KHR(
     VkPhysicalDevice d, VkFormat format, VkFormatProperties2KHR* p)
 {
-    vogl_log_call(__func__);
-    if (d && p) p->formatProperties = vogl_format_properties(phys_of(d), format);
+    vogl_GetPhysicalDeviceFormatProperties2(d, format, p);
 }
 
 VkResult VKAPI_CALL vogl_GetPhysicalDeviceImageFormatProperties2KHR(
     VkPhysicalDevice d, const VkPhysicalDeviceImageFormatInfo2KHR* info,
     VkImageFormatProperties2KHR* p)
 {
-    vogl_log_call(__func__);
-    if (!d || !info || !p) return VK_ERROR_INITIALIZATION_FAILED;
-    return image_format_properties(phys_of(d), info->format, info->type, info->tiling,
-                                   info->usage, info->flags, &p->imageFormatProperties);
+    return vogl_GetPhysicalDeviceImageFormatProperties2(d, info, p);
 }
 
 void VKAPI_CALL vogl_GetPhysicalDeviceQueueFamilyProperties2KHR(
     VkPhysicalDevice d, uint32_t* pCount, VkQueueFamilyProperties2KHR* p)
 {
-    vogl_log_call(__func__);
-    if (!d || !pCount) return;
-    if (!p) { *pCount = 1; return; }
-    if (*pCount >= 1) { p[0].queueFamilyProperties = phys_of(d)->queue_family; *pCount = 1; }
-    else *pCount = 0;
+    vogl_GetPhysicalDeviceQueueFamilyProperties2(d, pCount, p);
 }
 
 void VKAPI_CALL vogl_GetPhysicalDeviceMemoryProperties2KHR(
     VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties2KHR* p)
 {
-    vogl_log_call(__func__);
-    if (d && p) p->memoryProperties = phys_of(d)->memory;
+    vogl_GetPhysicalDeviceMemoryProperties2(d, p);
 }
 
 void VKAPI_CALL vogl_GetPhysicalDeviceSparseImageFormatProperties2KHR(
-    VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2KHR*,
-    uint32_t* pCount, VkSparseImageFormatProperties2KHR*)
+    VkPhysicalDevice d, const VkPhysicalDeviceSparseImageFormatInfo2KHR* info,
+    uint32_t* pCount, VkSparseImageFormatProperties2KHR* p)
 {
-    vogl_log_call(__func__);
-    if (pCount) *pCount = 0;
+    vogl_GetPhysicalDeviceSparseImageFormatProperties2(d, info, pCount, p);
 }
 
 // ── Расширения / слои ───────────────────────────────────────────────────
@@ -510,25 +509,13 @@ static VkResult fill_ext(const std::vector<VkExtensionProperties>& src,
     return copy < src.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-static VkExtensionProperties make_ext(const char* name, uint32_t spec) {
-    VkExtensionProperties e{};
-    std::snprintf(e.extensionName, sizeof(e.extensionName), "%s", name);
-    e.specVersion = spec;
-    return e;
-}
-
 VkResult VKAPI_CALL vogl_EnumerateInstanceExtensionProperties(
     const char* layer, uint32_t* pCount, VkExtensionProperties* p)
 {
     vogl_log_call(__func__);
     if (!pCount) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
-    static const std::vector<VkExtensionProperties> exts = {
-        make_ext(VK_KHR_SURFACE_EXTENSION_NAME, 25),
-        make_ext(VK_KHR_XLIB_SURFACE_EXTENSION_NAME, 6),
-        make_ext("VK_KHR_xcb_surface", 6),
-        make_ext(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 2),
-    };
+    const std::vector<VkExtensionProperties>& exts = vogl_instance_extension_list();
     return fill_ext(exts, pCount, p);
 }
 
@@ -538,9 +525,7 @@ VkResult VKAPI_CALL vogl_EnumerateDeviceExtensionProperties(
     vogl_log_call(__func__);
     if (!d || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
-    static const std::vector<VkExtensionProperties> exts = {
-        make_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70),
-    };
+    const std::vector<VkExtensionProperties>& exts = vogl_device_extension_list();
     return fill_ext(exts, pCount, p);
 }
 
@@ -561,6 +546,6 @@ VkResult VKAPI_CALL vogl_EnumerateDeviceLayerProperties(VkPhysicalDevice, uint32
 VkResult VKAPI_CALL vogl_EnumerateInstanceVersion(uint32_t* pVersion) {
     vogl_log_call(__func__);
     if (!pVersion) return VK_ERROR_INITIALIZATION_FAILED;
-    *pVersion = VK_API_VERSION_1_0;
+    *pVersion = VOGL_API_VERSION;
     return VK_SUCCESS;
 }

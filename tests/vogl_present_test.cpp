@@ -18,7 +18,6 @@
 #include <cstring>
 #include <vector>
 #include <unistd.h>
-#include <dlfcn.h>
 
 #include "tri.vert.spv.h"
 #include "tri.frag.spv.h"
@@ -65,94 +64,22 @@ int main() {
     VkSurfaceKHR surface;
     CHECK(vkCreateXlibSurfaceKHR(instance, &sci, nullptr, &surface));
 
-    // Прямой вызов ICD в обход Vulkan Loader.
-    const char* icd_path = std::getenv("VOGL_ICD_LIBRARY");
-    if (!icd_path) {
-        std::fprintf(stderr, "[DIRECT ICD] VOGL_ICD_LIBRARY is not set\n");
-        return 4;
-    }
-
-    void* icd_handle = dlopen(icd_path, RTLD_NOW | RTLD_LOCAL);
-    if (!icd_handle) {
-        std::fprintf(stderr, "[DIRECT ICD] dlopen failed: %s\n", dlerror());
-        return 4;
-    }
-
-    auto icd_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-        dlsym(icd_handle, "vk_icdGetInstanceProcAddr"));
-
-    std::printf("[DIRECT ICD] library=%s\n", icd_path);
-    std::printf("[DIRECT ICD] GIPA=%p\n",
-                reinterpret_cast<void*>(icd_gipa));
-
-    if (!icd_gipa) {
-        std::fprintf(stderr, "[DIRECT ICD] GIPA symbol not found: %s\n", dlerror());
-        return 4;
-    }
-
-    VkInstance marker = reinterpret_cast<VkInstance>(
-        static_cast<uintptr_t>(1));
-
-    auto direct_icd_fn =
-        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
-            icd_gipa(marker, "vkGetPhysicalDeviceSurfaceSupportKHR"));
-
-    std::printf("[DIRECT ICD] SurfaceSupport function=%p\n",
-                reinterpret_cast<void*>(direct_icd_fn));
-
-    VkBool32 icd_supported = VK_FALSE;
-    if (direct_icd_fn) {
-        VkResult icd_result =
-            direct_icd_fn(phys, 0, surface, &icd_supported);
-
-        std::printf("[DIRECT ICD] result=%d supported=%u\n",
-                    static_cast<int>(icd_result), icd_supported);
-    }
-
-    dlclose(icd_handle);
+    // Поддержка presentation — строго через Vulkan Loader (обход loader-а
+    // ничего не доказывает: он передаёт ICD другие handles, см. docs/AUDIT_RU.md).
     uint32_t qcount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcount, nullptr);
-    std::printf("[DIAG] queue family count=%u\n", qcount);
-
-    VkQueueFamilyProperties qprops{};
-    uint32_t qcapacity = 1;
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcapacity, &qprops);
-    std::printf("[DIAG] queue[0] flags=0x%x count=%u\n",
-                qprops.queueFlags, qprops.queueCount);
-
-    auto surface_support_fn =
-        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
-            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
-
-    std::printf("[DIAG] function pointer=%p\n",
-                reinterpret_cast<void*>(surface_support_fn));
-
-    Dl_info loader_info{};
-    if (surface_support_fn &&
-        dladdr(reinterpret_cast<void*>(surface_support_fn), &loader_info)) {
-        std::printf("[DIAG] pointer module=%s\n",
-                    loader_info.dli_fname ? loader_info.dli_fname : "(null)");
-        std::printf("[DIAG] pointer symbol=%s\n",
-                    loader_info.dli_sname ? loader_info.dli_sname : "(unknown)");
-        std::printf("[DIAG] symbol address=%p\n", loader_info.dli_saddr);
-    } else {
-        std::printf("[DIAG] dladdr failed\n");
-    }
-
-    VkBool32 direct_supported = VK_FALSE;
-    if (surface_support_fn) {
-        VkResult direct_result =
-            surface_support_fn(phys, 0, surface, &direct_supported);
-        std::printf("[DIAG] direct result=%d supported=%u\n",
-                    static_cast<int>(direct_result), direct_supported);
-    }
+    std::printf("[WSI] queue families: %u\n", qcount);
 
     VkBool32 supported = VK_FALSE;
-    VkResult normal_result =
-        vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, surface, &supported);
-    std::printf("[DIAG] normal result=%d supported=%u\n",
-                static_cast<int>(normal_result), supported);
-    if (!supported) { std::fprintf(stderr, "очередь не поддерживает presentation\n"); return 3; }
+    const VkResult support_result = vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, surface, &supported);
+    std::printf("[WSI] SurfaceSupport(family 0) через Loader: result=%d supported=%u\n",
+                static_cast<int>(support_result), supported);
+    if (support_result < 0 || !supported) {
+        std::fprintf(stderr, "очередь не поддерживает presentation\n"
+                             "  Подсказка: ./vogl.sh wsi покажет сообщения loader-а, ./vogl.sh bisect — "
+                             "доходит ли вызов до ICD вообще.\n");
+        return 3;
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

@@ -91,9 +91,11 @@ The project has been tested on:
 
 The Vulkan loader successfully negotiates the ICD interface, and VulkBridge can create an OpenGL 4.6 context on the tested hardware.
 
-Basic loader and rendering tests have passed.
+Basic loader, WSI, and rendering tests have passed. A manual Xlib presentation test also successfully opened a window and displayed a triangle on the tested system.
 
-**Important:** Vulkan presentation and full application compatibility are not yet established. The current WSI implementation has unresolved issues, and the project is not ready for general-purpose gaming.
+This confirms a basic presentation path only; it does not establish complete WSI or swapchain compatibility.
+
+**Important:** Full application compatibility is not established. The project remains experimental and is not ready for general-purpose gaming.
 
 ## Building
 
@@ -166,8 +168,8 @@ Known areas requiring further development include:
 - Image and texture resource handling.
 - Command buffer execution.
 - Vulkan synchronization semantics.
-- WSI surface and swapchain support.
-- Presentation and window-system integration.
+- Broader and more robust WSI surface and swapchain support.
+- Complete presentation and window-system integration.
 - Compatibility testing with real Vulkan applications.
 
 OpenGL and Vulkan have different execution and synchronization models. Translating between them requires more than mapping individual API calls.
@@ -279,9 +281,11 @@ VulkBridge выступает промежуточным слоем между V
 
 На проверенном оборудовании Vulkan Loader успешно согласует интерфейс ICD, а VulkBridge способен создать контекст OpenGL 4.6.
 
-Базовые тесты загрузчика и рендеринга пройдены.
+Базовые тесты загрузчика, WSI и рендеринга пройдены. При отдельном ручном тестировании Xlib Presentation также удалось открыть окно и вывести треугольник на проверенной системе.
 
-**Важно:** корректная работа Vulkan Presentation и совместимость с полноценными приложениями пока не подтверждены. В текущей реализации WSI остаются нерешённые проблемы. Проект ещё не готов к универсальному запуску игр.
+Это подтверждает только базовый путь вывода изображения, но не полную совместимость WSI и Swapchain.
+
+**Важно:** совместимость с полноценными Vulkan-приложениями не подтверждена. Проект остаётся экспериментальным и пока не готов к универсальному запуску игр.
 
 ## Сборка
 
@@ -354,8 +358,8 @@ VulkBridge находится на ранней стадии экспериме�
 - Работа с изображениями и текстурами.
 - Выполнение Command Buffer.
 - Семантика синхронизации Vulkan.
-- Поддержка WSI Surface и Swapchain.
-- Вывод изображения и интеграция с оконной системой.
+- Расширение и повышение надёжности поддержки WSI Surface и Swapchain.
+- Полноценная интеграция вывода изображения с оконной системой.
 - Проверка совместимости с реальными Vulkan-приложениями.
 
 OpenGL и Vulkan используют разные модели выполнения команд и синхронизации. Поэтому для их трансляции недостаточно простого сопоставления отдельных вызовов API.

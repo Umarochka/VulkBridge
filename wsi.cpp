@@ -18,41 +18,62 @@
 
 namespace {
 
-// Собственная ICD-owned Xlib surface. Handle создаётся VOGL и передаётся
-// Loader-у как ICD-specific surface handle.
-constexpr uint64_t VOGL_SURFACE_XLIB_MAGIC = 0x564F474C53555246ull;
-
+// Поверхность, созданная самим ICD (vkCreateXlibSurfaceKHR экспортируется из ICD).
+// Loader хранит её handle в VkIcdSurface::real_icd_surfaces[] и при вызовах
+// surface-функций передаёт именно его. Подлинность проверяем по реестру
+// инстанса (VoglInstance::surfaces), а НЕ разыменованием произвольного указателя.
 struct VoglSurfaceXlib {
-    uint64_t magic = VOGL_SURFACE_XLIB_MAGIC;
     VoglInstance* owner = nullptr;
     Display* display = nullptr;  // borrowed: Display принадлежит приложению
     Window window = 0;
 };
 
-// Зеркало VkIcdSurfaceXcb для legacy Loader-owned XCB surfaces.
+// Зеркало VkIcdSurfaceXcb (xcb-заголовки не подключаем; ABI идентичен).
 struct VoglIcdSurfaceXcb {
     VkIcdSurfaceBase base;
     void* connection;
     uint32_t window;
 };
 
-bool surface_window(VoglInstance* inst, VkSurfaceKHR surface, Window* win) {
+// Определяет окно по handle поверхности. Три варианта владельца:
+//   1. поверхность создал наш ICD (реестр инстанса);
+//   2. поверхность создал loader: VkIcdSurfaceXlib (platform == XLIB);
+//   3. поверхность создал loader: VkIcdSurfaceXcb  (platform == XCB).
+// kind (необязательный) получает человекочитаемое описание для логов.
+bool surface_window(VoglInstance* inst, VkSurfaceKHR surface, Window* win, const char** kind = nullptr) {
     if (!inst || !surface || !win) return false;
+    const void* p = reinterpret_cast<const void*>(surface);
 
-    auto* own = reinterpret_cast<VoglSurfaceXlib*>(surface);
-    if (own->magic == VOGL_SURFACE_XLIB_MAGIC) {
-        if (own->owner != inst || !own->window) return false;
-        *win = own->window;
-        return true;
+    {
+        std::lock_guard<std::mutex> lk(inst->surf_mutex);
+        if (inst->surfaces.count(p)) {
+            const auto* own = static_cast<const VoglSurfaceXlib*>(p);
+            if (own->owner != inst || !own->window) return false;
+            *win = own->window;
+            if (kind) *kind = "ICD-owned xlib";
+            return true;
+        }
     }
 
-    auto* base = reinterpret_cast<VkIcdSurfaceBase*>(surface);
-    if (base->platform == VK_ICD_WSI_PLATFORM_XCB) {
-        *win = static_cast<Window>(
-            reinterpret_cast<VoglIcdSurfaceXcb*>(surface)->window);
+    // Не наш handle: это структура loader-а (VkIcdSurface*), начинающаяся с VkIcdSurfaceBase.
+    if (reinterpret_cast<uintptr_t>(p) % alignof(VkIcdSurfaceBase) != 0) return false;
+    const auto* base = static_cast<const VkIcdSurfaceBase*>(p);
+    switch (base->platform) {
+    case VK_ICD_WSI_PLATFORM_XLIB: {
+        const auto* x = static_cast<const VkIcdSurfaceXlib*>(p);
+        *win = static_cast<Window>(x->window);
+        if (kind) *kind = "loader-owned xlib";
         return *win != 0;
     }
-    return false;
+    case VK_ICD_WSI_PLATFORM_XCB: {
+        const auto* x = static_cast<const VoglIcdSurfaceXcb*>(p);
+        *win = static_cast<Window>(x->window);
+        if (kind) *kind = "loader-owned xcb";
+        return *win != 0;
+    }
+    default:
+        return false;
+    }
 }
 
 bool window_size(VoglInstance* inst, Window w, uint32_t* ww, uint32_t* wh) {
@@ -111,10 +132,14 @@ VkResult VKAPI_CALL vogl_CreateXlibSurfaceKHR(
     surface->owner = inst;
     surface->display = pInfo->dpy;
     surface->window = pInfo->window;
+    {
+        std::lock_guard<std::mutex> lk(inst->surf_mutex);
+        inst->surfaces.insert(static_cast<const void*>(surface));
+    }
 
     *pSurface = vogl_to<VkSurfaceKHR>(surface);
-    vogl_log_info("Xlib surface создана: window=0x%lx, extent=%ux%u",
-                  static_cast<unsigned long>(surface->window), width, height);
+    vogl_log_info("Xlib surface создана (ICD-owned): handle=%p window=0x%lx extent=%ux%u",
+                  static_cast<void*>(surface), static_cast<unsigned long>(surface->window), width, height);
     return VK_SUCCESS;
 }
 
@@ -128,15 +153,14 @@ void VKAPI_CALL vogl_DestroySurfaceKHR(
 
     auto* inst = vogl_from<VoglInstance>(instance);
     auto* surface = reinterpret_cast<VoglSurfaceXlib*>(surfaceHandle);
-
-    if (surface->magic != VOGL_SURFACE_XLIB_MAGIC ||
-        surface->owner != inst) {
-        std::fprintf(stderr, "[VOGL WSI] DestroySurfaceKHR: invalid surface handle\\n");
-        return;
+    {
+        std::lock_guard<std::mutex> lk(inst->surf_mutex);
+        if (inst->surfaces.erase(static_cast<const void*>(surface)) == 0) {
+            vogl_log_warn("DestroySurfaceKHR: handle %p не создавался этим ICD — игнорируется",
+                          reinterpret_cast<void*>(surfaceHandle));
+            return;
+        }
     }
-
-    surface->magic = 0;
-    surface->owner = nullptr;
     delete surface;
 }
 
@@ -154,19 +178,28 @@ VkResult VKAPI_CALL vogl_GetPhysicalDeviceSurfaceSupportKHR(
     *pSupported = VK_FALSE;
     auto* phys = vogl_from<VoglPhysicalDevice>(pd);
     Window win = 0;
+    const char* kind = "?";
 
-    if (!surface_window(phys->instance, surface, &win))
+    if (!surface_window(phys->instance, surface, &win, &kind)) {
+        vogl_log_warn("SurfaceSupport: handle %p не опознан как поверхность (ни ICD-owned, ни loader-owned xlib/xcb)",
+                      reinterpret_cast<void*>(surface));
         return VK_ERROR_SURFACE_LOST_KHR;
+    }
 
-    if (queueFamily != 0) return VK_SUCCESS;
+    if (queueFamily != 0) {
+        vogl_log_info("SurfaceSupport: family=%u не существует (есть только 0) -> supported=0", queueFamily);
+        return VK_SUCCESS;
+    }
 
     uint32_t width = 0, height = 0;
-    if (!window_size(phys->instance, win, &width, &height))
+    if (!window_size(phys->instance, win, &width, &height)) {
+        vogl_log_warn("SurfaceSupport: окно 0x%lx недоступно (XGetGeometry)", static_cast<unsigned long>(win));
         return VK_ERROR_SURFACE_LOST_KHR;
+    }
 
     *pSupported = VK_TRUE;
-    vogl_log_info("SurfaceSupport: family=%u window=0x%lx supported=1",
-                  queueFamily, static_cast<unsigned long>(win));
+    vogl_log_info("SurfaceSupport: family=%u window=0x%lx (%s, %ux%u) supported=1",
+                  queueFamily, static_cast<unsigned long>(win), kind, width, height);
     return VK_SUCCESS;
 }
 

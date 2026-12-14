@@ -29,3 +29,6 @@ checkpoint_*
 # Local development data
 compatdata/
 steamapps/
+
+# Generated reports
+reports/

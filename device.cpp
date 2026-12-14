@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "gl_context.hpp"
+#include "vulkan11.hpp"
 #include <vulkan/vk_layer.h>
 
 VkResult VKAPI_CALL vogl_CreateDevice(
@@ -25,6 +26,8 @@ VkResult VKAPI_CALL vogl_CreateDevice(
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!std::strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
             dev->ext_swapchain = true;
+        } else if (vogl_device_extension_supported(name)) {
+            // maintenance1/2/3, dedicated_allocation, *_memory_requirements2, bind_memory2, ...
         } else {
             vogl_log_warn("Device extension не поддерживается: %s", name);
             delete dev;
@@ -39,6 +42,13 @@ VkResult VKAPI_CALL vogl_CreateDevice(
     {
         if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR) {
             requested = &reinterpret_cast<const VkPhysicalDeviceFeatures2KHR*>(node)->features;
+        } else if (vogl_is_core11_feature_struct(node->sType)) {
+            const char* what = "";
+            if (!vogl_core11_features_supported(node, &what)) {
+                vogl_log_warn("Запрошена неподдерживаемая feature: %s", what);
+                delete dev;
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         } else if (node->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
             // служебная структура loader — нормальна
         } else {

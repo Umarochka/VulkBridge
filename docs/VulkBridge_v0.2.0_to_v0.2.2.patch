@@ -1,0 +1,1718 @@
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/CHANGELOG_RU.md VOGL_v0.2.1/CHANGELOG_RU.md
+--- VOGL_v0.2.0/CHANGELOG_RU.md	2026-12-12 09:38:18.000000000 +0000
++++ VOGL_v0.2.1/CHANGELOG_RU.md	2026-12-13 08:06:08.523005423 +0000
+@@ -1,5 +1,25 @@
+ # Changelog
+ 
++## 0.2.2 (VulkBridge) — Vulkan 1.1
++* API версии **1.1** (инстанс и устройство; manifest `api_version` 1.1.0).
++* `vulkan11.cpp`: все функции ядра 1.1 — `*2`-запросы с обработкой pNext-цепочек
++  (subgroup/point clipping/maintenance3/ID/multiview/protected; фичи multiview, 16-bit storage,
++  variable pointers, protected memory, ycbcr, draw parameters — честно `false`), `vkBindBuffer/ImageMemory2`,
++  `vkGet*MemoryRequirements2` (+`VkMemoryDedicatedRequirements`), `vkTrimCommandPool`, `vkGetDeviceQueue2`,
++  `vkGetDescriptorSetLayoutSupport`, `vkEnumeratePhysicalDeviceGroups`, external-*-properties (нет внешних
++  типов), descriptor update templates, `vkAcquireNextImage2KHR`, `VK_KHR_get_surface_capabilities2`.
++* Расширения устройства: maintenance1/2/3, dedicated_allocation, get_memory_requirements2, bind_memory2,
++  descriptor_update_template, sampler_mirror_clamp_to_edge, storage_buffer_storage_class,
++  relaxed_block_layout, device_group; инстанса: get_surface_capabilities2, device_group_creation.
++* **Viewport с отрицательной высотой** (maintenance1, обязателен для 1.1): область пересчитывается,
++  Y инвертируется в вершинном шейдере через uniform `vogl_flip_y` (только если VS — последняя стадия).
++* `CreateDevice` понимает фичи ядра 1.1 в pNext и отклоняет неподдерживаемые.
++
++## 0.2.1 (VulkBridge)
++WSI: реестр ICD-owned поверхностей, поддержка loader-owned Xlib, корректный `vk_icdGetPhysicalDeviceProcAddr`,
++диагностика; тест `vogl_wsi_probe` (через loader); команды `vogl.sh wsi` / `vogl.sh bisect`; `tools/loader_bisect`;
++аудит в `docs/AUDIT_RU.md`. **Не компилировалось** в среде автора правок.
++
+ ## 0.2.0
+ Полная переработка ядра (см. README_RU.md): память на persistent GL-буферах, изображения/виды/семплеры,
+ SPIR-V→GLSL, pipelines, воспроизведение команд, render pass/FBO, fence/events/queries, WSI (Xlib/XCB, swapchain,
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/CMakeLists.txt VOGL_v0.2.1/CMakeLists.txt
+--- VOGL_v0.2.0/CMakeLists.txt	2026-12-12 00:39:58.000000000 +0000
++++ VOGL_v0.2.1/CMakeLists.txt	2026-12-13 08:06:08.521968251 +0000
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(vogl_icd VERSION 0.2.0 LANGUAGES C CXX)
++project(VulkBridge VERSION 0.2.2 LANGUAGES C CXX)
+ 
+ set(CMAKE_C_STANDARD 17)
+ set(CMAKE_C_STANDARD_REQUIRED ON)
+@@ -38,6 +38,7 @@
+   gl_context.cpp
+   instance.cpp
+   physical_device.cpp
++  vulkan11.cpp
+   device.cpp
+   memory_buffer.cpp
+   image.cpp
+@@ -109,6 +110,17 @@
+   set_tests_properties(vogl_loader_probe PROPERTIES ENVIRONMENT "VOGL_LOG_LEVEL=3")
+ endif()
+ 
++# WSI через Vulkan Loader (без glslang): проверка surface/caps/formats/present modes.
++add_executable(vogl_wsi_probe tests/vogl_wsi_probe.cpp)
++target_include_directories(vogl_wsi_probe PRIVATE ${VULKAN_HEADERS_DIR})
++target_link_libraries(vogl_wsi_probe PRIVATE ${VULKAN_LOADER_LIBRARY} X11::X11)
++if(BUILD_TESTING)
++  add_test(NAME vogl_wsi COMMAND ${CMAKE_COMMAND} -E env ${VOGL_ENV} "VK_LOADER_DEBUG=error,warn"
++           "$<TARGET_FILE:vogl_wsi_probe>")
++  # Код 77 (нет DISPLAY) — пропуск, а не провал.
++  set_tests_properties(vogl_wsi PROPERTIES ENVIRONMENT "VOGL_LOG_LEVEL=2" SKIP_RETURN_CODE 77)
++endif()
++
+ if(GLSLANG_VALIDATOR)
+   set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders")
+   set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/README_RU.md VOGL_v0.2.1/README_RU.md
+--- VOGL_v0.2.0/README_RU.md	2026-12-12 09:38:18.000000000 +0000
++++ VOGL_v0.2.1/README_RU.md	2026-12-13 08:06:08.522571566 +0000
+@@ -1,10 +1,10 @@
+-# VOGL v0.2.0 — Vulkan → OpenGL (Vulkan ICD для Intel HD 4600 / Mesa Crocus)
++# VulkBridge v0.2.2 — Vulkan → OpenGL (Vulkan ICD для Intel HD 4600 / Mesa Crocus)
+ 
+ Vulkan ICD, который транслирует Vulkan 1.0 в OpenGL 4.5/4.6. Цель — запускать
+ нативные Vulkan-приложения (в перспективе Dota 2) на GPU, где собственный
+ Vulkan-драйвер неполноценен, а OpenGL работает аппаратно.
+ 
+-> **Статус: ранняя версия, код НЕ компилировался на стороне автора.** Он написан
++> **Статус: ранняя версия (проект VulkBridge). Код v0.2.1 НЕ компилировался на стороне автора правок; v0.2.0 собирался у пользователя.** Он написан
+ > без доступа к заголовкам Vulkan/OpenGL. Первая сборка почти наверняка выдаст
+ > ошибки компиляции — пришлите `logs/build.log`, исправим. Совместимость с Dota 2
+ > **не заявляется** и не проверена.
+@@ -24,7 +24,7 @@
+ | Команды | запись в `std::variant`, воспроизведение в `vkQueueSubmit` одним проходом под GL-контекстом |
+ | Render pass | FBO на framebuffer, clear/load ops, subpass draw buffers, resolve |
+ | Синхронизация | fence = `glFenceSync`; семафоры — порядок GL; барьеры → `glMemoryBarrier` |
+-| WSI | surface создаёт loader (Xlib/XCB); swapchain на GL-текстурах; present = blit с переворотом Y в окно через shared GLX-контекст + `glXSwapBuffers` |
++| WSI | surface: Xlib создаёт ICD (по умолчанию) либо loader (`VOGL_WSI_LOADER_SURFACES=1`), XCB — loader; swapchain на GL-текстурах; present = blit с переворотом Y в окно через shared GLX-контекст + `glXSwapBuffers` |
+ | Потоки | любой вызов GL идёт под `VoglGLScope` (мьютекс + привязка контекста к текущему потоку) |
+ 
+ ### Важные семантические решения
+@@ -42,6 +42,8 @@
+ ./vogl.sh build      # лог: logs/build.log
+ ./vogl.sh test       # ctest: loader probe + render
+ ./vogl.sh render     # offscreen-тесты: треугольник, текстура+UBO, compute
++./vogl.sh wsi        # WSI строго через loader (surface/caps/formats/modes), лог logs/wsi.log
++./vogl.sh bisect     # mock-ICD: loader виноват или VulkBridge? (нужен только gcc)
+ ./vogl.sh present    # окно X11 на 3 секунды (должен быть виден треугольник ВЕРШИНОЙ ВВЕРХ)
+ ./vogl.sh vulkaninfo # vulkaninfo --summary через изолированный ICD
+ ./vogl.sh report     # диагностический отчёт
+@@ -57,6 +59,7 @@
+ | `VOGL_LOG_CALLS=1` | лог каждого вызова Vulkan |
+ | `VOGL_GL_DEBUG=1` | GL debug output (сообщения драйвера в лог) |
+ | `VOGL_DUMP_SHADERS=/tmp/vogl_shaders` | сохранять сгенерированный GLSL |
++| `VOGL_WSI_LOADER_SURFACES=1` | не экспортировать `vkCreateXlibSurfaceKHR`: поверхности создаёт loader (для бисекции WSI) |
+ | `VOGL_GL_STICKY=1` | не отпускать GL-контекст между вызовами (быстрее, только для однопоточных приложений) |
+ 
+ ## Запуск игры (после прохождения тестов)
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/cmd_exec.cpp VOGL_v0.2.1/cmd_exec.cpp
+--- VOGL_v0.2.0/cmd_exec.cpp	2026-12-12 18:52:18.000000000 +0000
++++ VOGL_v0.2.1/cmd_exec.cpp	2026-12-13 08:05:40.026643422 +0000
+@@ -910,13 +910,24 @@
+ 
+         std::vector<GLfloat> vp(nv * 4);
+         std::vector<GLdouble> dr(nv * 2);
++        // Отрицательная высота (VK_KHR_maintenance1): область — [y+height, y], а
++        // инверсию по Y делает вершинный шейдер (vogl_flip_y), т.к. GL не принимает
++        // отрицательный viewport. Знак берётся по viewport 0.
++        bool flip_y = false;
+         for (size_t i = 0; i < nv; ++i) {
+-            vp[i * 4 + 0] = vps[i].x; vp[i * 4 + 1] = vps[i].y;
+-            vp[i * 4 + 2] = vps[i].width; vp[i * 4 + 3] = vps[i].height;
++            float y = vps[i].y, h = vps[i].height;
++            if (h < 0.0f) { y += h; h = -h; if (i == 0) flip_y = true; }
++            vp[i * 4 + 0] = vps[i].x; vp[i * 4 + 1] = y;
++            vp[i * 4 + 2] = vps[i].width; vp[i * 4 + 3] = h;
+             dr[i * 2 + 0] = vps[i].minDepth; dr[i * 2 + 1] = vps[i].maxDepth;
+         }
+         glViewportArrayv(0, static_cast<GLsizei>(nv), vp.data());
+         glDepthRangeArrayv(0, static_cast<GLsizei>(nv), dr.data());
++        if (p->flip_y_loc >= 0) {
++            glProgramUniform1f(p->program, p->flip_y_loc, flip_y ? -1.0f : 1.0f);
++        } else if (flip_y) {
++            vogl_log_warn("Viewport с отрицательной высотой при tessellation/geometry шейдерах не поддерживается — Y не инвертирован");
++        }
+ 
+         std::vector<GLint> sc(ns * 4);
+         for (size_t i = 0; i < ns; ++i) {
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/device.cpp VOGL_v0.2.1/device.cpp
+--- VOGL_v0.2.0/device.cpp	2026-12-11 09:18:00.000000000 +0000
++++ VOGL_v0.2.1/device.cpp	2026-12-13 08:05:13.923270049 +0000
+@@ -3,6 +3,7 @@
+ // ─────────────────────────────────────────────────────────────────────────────
+ 
+ #include "gl_context.hpp"
++#include "vulkan11.hpp"
+ #include <vulkan/vk_layer.h>
+ 
+ VkResult VKAPI_CALL vogl_CreateDevice(
+@@ -25,6 +26,8 @@
+         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+         if (!std::strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+             dev->ext_swapchain = true;
++        } else if (vogl_device_extension_supported(name)) {
++            // maintenance1/2/3, dedicated_allocation, *_memory_requirements2, bind_memory2, ...
+         } else {
+             vogl_log_warn("Device extension не поддерживается: %s", name);
+             delete dev;
+@@ -39,6 +42,13 @@
+     {
+         if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR) {
+             requested = &reinterpret_cast<const VkPhysicalDeviceFeatures2KHR*>(node)->features;
++        } else if (vogl_is_core11_feature_struct(node->sType)) {
++            const char* what = "";
++            if (!vogl_core11_features_supported(node, &what)) {
++                vogl_log_warn("Запрошена неподдерживаемая feature: %s", what);
++                delete dev;
++                return VK_ERROR_FEATURE_NOT_PRESENT;
++            }
+         } else if (node->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
+             // служебная структура loader — нормальна
+         } else {
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/icd_entry.cpp VOGL_v0.2.1/icd_entry.cpp
+--- VOGL_v0.2.0/icd_entry.cpp	2026-12-13 02:23:16.000000000 +0000
++++ VOGL_v0.2.1/icd_entry.cpp	2026-12-13 08:05:13.922018203 +0000
+@@ -6,8 +6,12 @@
+ //   vk_icdGetInstanceProcAddr
+ //   vk_icdGetPhysicalDeviceProcAddr
+ //
+-// vkCreate*SurfaceKHR / vkDestroySurfaceKHR мы НЕ экспортируем: поверхности
+-// создаёт сам loader (VkIcdSurface*), см. wsi.cpp.
++// Поверхности: по умолчанию vkCreateXlibSurfaceKHR / vkDestroySurfaceKHR
++// экспортируются из ICD (как в Mesa): loader хранит наш handle в
++// VkIcdSurface::real_icd_surfaces[] и передаёт его обратно. При
++// VOGL_WSI_LOADER_SURFACES=1 мы их НЕ отдаём — поверхности создаёт сам loader
++// (в ICD приходит указатель на VkIcdSurfaceXlib/Xcb). Оба режима разбирает
++// wsi.cpp; переключатель нужен для бисекции проблем с loader-ом.
+ //
+ // Каждая функция объявляется через VOGL_DECL (тип берётся из PFN_vk*), поэтому
+ // несовпадение сигнатуры с Vulkan обнаруживается компилятором/линкером.
+@@ -31,6 +35,13 @@
+     X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
+     X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
+     X(GetPhysicalDeviceXlibPresentationSupportKHR) \
++    X(EnumeratePhysicalDeviceGroups) \
++    X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties2) \
++    X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceQueueFamilyProperties2) \
++    X(GetPhysicalDeviceMemoryProperties2) X(GetPhysicalDeviceSparseImageFormatProperties2) \
++    X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceExternalFenceProperties) \
++    X(GetPhysicalDeviceExternalSemaphoreProperties) \
++    X(GetPhysicalDeviceSurfaceCapabilities2KHR) X(GetPhysicalDeviceSurfaceFormats2KHR) \
+     X(CreateDevice) X(GetDeviceProcAddr)
+ 
+ #define VOGL_DEVICE_FUNCTIONS(X) \
+@@ -65,7 +76,54 @@
+     X(CreateFence) X(DestroyFence) X(ResetFences) X(GetFenceStatus) X(WaitForFences) \
+     X(CreateSemaphore) X(DestroySemaphore) X(CreateEvent) X(DestroyEvent) X(GetEventStatus) X(SetEvent) X(ResetEvent) \
+     X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) \
+-    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)
++    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR) \
++    X(AcquireNextImage2KHR) \
++    X(BindBufferMemory2) X(BindImageMemory2) X(GetBufferMemoryRequirements2) X(GetImageMemoryRequirements2) \
++    X(GetImageSparseMemoryRequirements2) X(TrimCommandPool) X(GetDeviceQueue2) X(GetDescriptorSetLayoutSupport) \
++    X(CreateSamplerYcbcrConversion) X(DestroySamplerYcbcrConversion) X(GetDeviceGroupPeerMemoryFeatures) \
++    X(CmdSetDeviceMask) X(CmdDispatchBase) \
++    X(CreateDescriptorUpdateTemplate) X(DestroyDescriptorUpdateTemplate) X(UpdateDescriptorSetWithTemplate)
++
++// KHR-имена, указывающие на ту же реализацию, что и функция ядра 1.1.
++#define VOGL_PHYSDEV_ALIASES(A) \
++    A(GetPhysicalDeviceExternalBufferPropertiesKHR, GetPhysicalDeviceExternalBufferProperties) \
++    A(GetPhysicalDeviceExternalFencePropertiesKHR, GetPhysicalDeviceExternalFenceProperties) \
++    A(GetPhysicalDeviceExternalSemaphorePropertiesKHR, GetPhysicalDeviceExternalSemaphoreProperties)
++#define VOGL_INSTANCE_ALIASES(A) \
++    A(EnumeratePhysicalDeviceGroupsKHR, EnumeratePhysicalDeviceGroups)
++#define VOGL_DEVICE_ALIASES(A) \
++    A(BindBufferMemory2KHR, BindBufferMemory2) A(BindImageMemory2KHR, BindImageMemory2) \
++    A(GetBufferMemoryRequirements2KHR, GetBufferMemoryRequirements2) \
++    A(GetImageMemoryRequirements2KHR, GetImageMemoryRequirements2) \
++    A(GetImageSparseMemoryRequirements2KHR, GetImageSparseMemoryRequirements2) \
++    A(TrimCommandPoolKHR, TrimCommandPool) A(GetDescriptorSetLayoutSupportKHR, GetDescriptorSetLayoutSupport) \
++    A(CreateSamplerYcbcrConversionKHR, CreateSamplerYcbcrConversion) \
++    A(DestroySamplerYcbcrConversionKHR, DestroySamplerYcbcrConversion) \
++    A(GetDeviceGroupPeerMemoryFeaturesKHR, GetDeviceGroupPeerMemoryFeatures) \
++    A(CmdSetDeviceMaskKHR, CmdSetDeviceMask) A(CmdDispatchBaseKHR, CmdDispatchBase) \
++    A(CreateDescriptorUpdateTemplateKHR, CreateDescriptorUpdateTemplate) \
++    A(DestroyDescriptorUpdateTemplateKHR, DestroyDescriptorUpdateTemplate) \
++    A(UpdateDescriptorSetWithTemplateKHR, UpdateDescriptorSetWithTemplate)
++
++// Функции physical-device уровня (первый параметр — VkPhysicalDevice).
++// Только их vk_icdGetPhysicalDeviceProcAddr имеет право отдавать loader-у.
++#define VOGL_PHYSDEV_FUNCTIONS(X) \
++    X(EnumerateDeviceExtensionProperties) X(EnumerateDeviceLayerProperties) \
++    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceQueueFamilyProperties) \
++    X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceFormatProperties) \
++    X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceSparseImageFormatProperties) \
++    X(GetPhysicalDeviceProperties2KHR) X(GetPhysicalDeviceFeatures2KHR) X(GetPhysicalDeviceFormatProperties2KHR) \
++    X(GetPhysicalDeviceImageFormatProperties2KHR) X(GetPhysicalDeviceQueueFamilyProperties2KHR) \
++    X(GetPhysicalDeviceMemoryProperties2KHR) X(GetPhysicalDeviceSparseImageFormatProperties2KHR) \
++    X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
++    X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
++    X(GetPhysicalDeviceXlibPresentationSupportKHR) X(CreateDevice) \
++    X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties2) \
++    X(GetPhysicalDeviceImageFormatProperties2) X(GetPhysicalDeviceQueueFamilyProperties2) \
++    X(GetPhysicalDeviceMemoryProperties2) X(GetPhysicalDeviceSparseImageFormatProperties2) \
++    X(GetPhysicalDeviceExternalBufferProperties) X(GetPhysicalDeviceExternalFenceProperties) \
++    X(GetPhysicalDeviceExternalSemaphoreProperties) \
++    X(GetPhysicalDeviceSurfaceCapabilities2KHR) X(GetPhysicalDeviceSurfaceFormats2KHR)
+ 
+ #define VOGL_DECLARE(n) VOGL_DECL(n);
+ VOGL_INSTANCE_FUNCTIONS(VOGL_DECLARE)
+@@ -86,6 +144,10 @@
+ #define ADD(n) r.emplace("vk" #n, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##n));
+         VOGL_INSTANCE_FUNCTIONS(ADD)
+ #undef ADD
++#define ALIAS(a, t) r.emplace("vk" #a, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##t));
++        VOGL_INSTANCE_ALIASES(ALIAS)
++        VOGL_PHYSDEV_ALIASES(ALIAS)
++#undef ALIAS
+         r.emplace("vkGetPhysicalDeviceXcbPresentationSupportKHR",
+                   reinterpret_cast<PFN_vkVoidFunction>(&vogl_GetPhysicalDeviceXcbPresentationSupportKHR));
+         return r;
+@@ -99,6 +161,9 @@
+ #define ADD(n) r.emplace("vk" #n, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##n));
+         VOGL_DEVICE_FUNCTIONS(ADD)
+ #undef ADD
++#define ALIAS(a, t) r.emplace("vk" #a, reinterpret_cast<PFN_vkVoidFunction>(&vogl_##t));
++        VOGL_DEVICE_ALIASES(ALIAS)
++#undef ALIAS
+         r.emplace("vkGetDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(&vogl_GetDeviceProcAddr));
+         return r;
+     }();
+@@ -110,6 +175,34 @@
+     return it == m.end() ? nullptr : it->second;
+ }
+ 
++bool is_physdev_function(const char* n) {
++    static const std::unordered_set<std::string_view> names = [] {
++        std::unordered_set<std::string_view> r;
++#define ADD(x) r.insert("vk" #x);
++        VOGL_PHYSDEV_FUNCTIONS(ADD)
++#undef ADD
++#define ALIAS(a, t) r.insert("vk" #a);
++        VOGL_PHYSDEV_ALIASES(ALIAS)
++#undef ALIAS
++        r.insert("vkGetPhysicalDeviceXcbPresentationSupportKHR");
++        return r;
++    }();
++    return names.count(n) != 0;
++}
++
++// VOGL_WSI_LOADER_SURFACES=1: не экспортировать vkCreateXlibSurfaceKHR/vkDestroySurfaceKHR.
++bool loader_owned_surfaces() {
++    static const bool v = [] {
++        const char* e = std::getenv("VOGL_WSI_LOADER_SURFACES");
++        return e && std::atoi(e) != 0;
++    }();
++    return v;
++}
++
++bool is_icd_surface_function(const char* n) {
++    return !std::strcmp(n, "vkCreateXlibSurfaceKHR") || !std::strcmp(n, "vkDestroySurfaceKHR");
++}
++
+ bool is_global_function(const char* n) {
+     return !std::strcmp(n, "vkCreateInstance") ||
+            !std::strcmp(n, "vkEnumerateInstanceExtensionProperties") ||
+@@ -144,26 +237,23 @@
+     if (!instance) {
+         fn = is_global_function(pName) ? lookup(instance_map(), pName) : nullptr;
+     } else {
++        if (loader_owned_surfaces() && is_icd_surface_function(pName)) {
++            vogl_log_debug("vkGetInstanceProcAddr(%s): скрыто (VOGL_WSI_LOADER_SURFACES=1)", pName);
++            return nullptr;
++        }
+         fn = lookup(instance_map(), pName);
+         if (!fn) fn = lookup(device_map(), pName);
+     }
+-    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
+-        std::fprintf(stderr, "[VOGL DISPATCH] GetInstanceProcAddr instance=%p name=%s result=%p\\n",
+-                     reinterpret_cast<void*>(instance), pName,
+-                     reinterpret_cast<void*>(fn));
+-    }
+     if (!fn) vogl_log_debug("vkGetInstanceProcAddr(%s): не реализовано", pName);
+     return fn;
+ }
+ 
+-extern "C" VOGL_EXPORT PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
+-    if (!pName) return nullptr;
+-    PFN_vkVoidFunction fn = lookup(instance_map(), pName);
+-    std::fprintf(stderr,
+-        "[VOGL PHYS-PROC] instance=%p name=%s result=%p\\n",
+-        reinterpret_cast<void*>(instance), pName,
+-        reinterpret_cast<void*>(fn));
+-    return fn;
++// Loader вызывает её для функций physical-device уровня, которых он сам не знает
++// (расширения). Отдаём ТОЛЬКО такие функции: instance/device-функции здесь
++// возвращать нельзя.
++extern "C" VOGL_EXPORT PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char* pName) {
++    if (!pName || !is_physdev_function(pName)) return nullptr;
++    return lookup(instance_map(), pName);
+ }
+ 
+ // Некоторые загрузчики/инструменты ищут vkGetInstanceProcAddr напрямую.
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/instance.cpp VOGL_v0.2.1/instance.cpp
+--- VOGL_v0.2.0/instance.cpp	2026-12-11 19:43:18.000000000 +0000
++++ VOGL_v0.2.1/instance.cpp	2026-12-13 08:05:13.922820797 +0000
+@@ -3,6 +3,7 @@
+ // ─────────────────────────────────────────────────────────────────────────────
+ 
+ #include "gl_context.hpp"
++#include "vulkan11.hpp"
+ 
+ VkResult VKAPI_CALL vogl_CreateInstance(
+     const VkInstanceCreateInfo* pCreateInfo,
+@@ -30,6 +31,7 @@
+         else if (!std::strcmp(name, VK_KHR_XLIB_SURFACE_EXTENSION_NAME)) inst->ext_xlib = true;
+         else if (!std::strcmp(name, "VK_KHR_xcb_surface")) inst->ext_xcb = true;
+         else if (!std::strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) inst->ext_props2 = true;
++        else if (vogl_instance_extension_supported(name)) { /* get_surface_capabilities2, device_group_creation: без состояния */ }
+         else {
+             vogl_log_warn("Instance extension не поддерживается: %s", name);
+             delete inst;
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/physical_device.cpp VOGL_v0.2.1/physical_device.cpp
+--- VOGL_v0.2.0/physical_device.cpp	2026-12-12 09:37:28.000000000 +0000
++++ VOGL_v0.2.1/physical_device.cpp	2026-12-13 08:05:18.578585830 +0000
+@@ -5,6 +5,7 @@
+ 
+ #include "gl_context.hpp"
+ #include "formats.hpp"
++#include "vulkan11.hpp"
+ #include <unordered_set>
+ #include <unistd.h>
+ 
+@@ -445,57 +446,55 @@
+ }
+ 
+ // ── VK_KHR_get_physical_device_properties2 ──────────────────────────────
++// KHR-имена совпадают по типам с функциями ядра 1.1 и делегируют им
++// (реализация с обработкой pNext-цепочек — в vulkan11.cpp).
++
++VOGL_DECL(GetPhysicalDeviceProperties2);
++VOGL_DECL(GetPhysicalDeviceFeatures2);
++VOGL_DECL(GetPhysicalDeviceFormatProperties2);
++VOGL_DECL(GetPhysicalDeviceImageFormatProperties2);
++VOGL_DECL(GetPhysicalDeviceQueueFamilyProperties2);
++VOGL_DECL(GetPhysicalDeviceMemoryProperties2);
++VOGL_DECL(GetPhysicalDeviceSparseImageFormatProperties2);
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice d, VkPhysicalDeviceProperties2KHR* p) {
+-    vogl_log_call(__func__);
+-    if (d && p) p->properties = phys_of(d)->properties;
++    vogl_GetPhysicalDeviceProperties2(d, p);
+ }
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceFeatures2KHR(VkPhysicalDevice d, VkPhysicalDeviceFeatures2KHR* p) {
+-    vogl_log_call(__func__);
+-    if (d && p) p->features = phys_of(d)->features;
++    vogl_GetPhysicalDeviceFeatures2(d, p);
+ }
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceFormatProperties2KHR(
+     VkPhysicalDevice d, VkFormat format, VkFormatProperties2KHR* p)
+ {
+-    vogl_log_call(__func__);
+-    if (d && p) p->formatProperties = vogl_format_properties(phys_of(d), format);
++    vogl_GetPhysicalDeviceFormatProperties2(d, format, p);
+ }
+ 
+ VkResult VKAPI_CALL vogl_GetPhysicalDeviceImageFormatProperties2KHR(
+     VkPhysicalDevice d, const VkPhysicalDeviceImageFormatInfo2KHR* info,
+     VkImageFormatProperties2KHR* p)
+ {
+-    vogl_log_call(__func__);
+-    if (!d || !info || !p) return VK_ERROR_INITIALIZATION_FAILED;
+-    return image_format_properties(phys_of(d), info->format, info->type, info->tiling,
+-                                   info->usage, info->flags, &p->imageFormatProperties);
++    return vogl_GetPhysicalDeviceImageFormatProperties2(d, info, p);
+ }
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceQueueFamilyProperties2KHR(
+     VkPhysicalDevice d, uint32_t* pCount, VkQueueFamilyProperties2KHR* p)
+ {
+-    vogl_log_call(__func__);
+-    if (!d || !pCount) return;
+-    if (!p) { *pCount = 1; return; }
+-    if (*pCount >= 1) { p[0].queueFamilyProperties = phys_of(d)->queue_family; *pCount = 1; }
+-    else *pCount = 0;
++    vogl_GetPhysicalDeviceQueueFamilyProperties2(d, pCount, p);
+ }
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceMemoryProperties2KHR(
+     VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties2KHR* p)
+ {
+-    vogl_log_call(__func__);
+-    if (d && p) p->memoryProperties = phys_of(d)->memory;
++    vogl_GetPhysicalDeviceMemoryProperties2(d, p);
+ }
+ 
+ void VKAPI_CALL vogl_GetPhysicalDeviceSparseImageFormatProperties2KHR(
+-    VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2KHR*,
+-    uint32_t* pCount, VkSparseImageFormatProperties2KHR*)
++    VkPhysicalDevice d, const VkPhysicalDeviceSparseImageFormatInfo2KHR* info,
++    uint32_t* pCount, VkSparseImageFormatProperties2KHR* p)
+ {
+-    vogl_log_call(__func__);
+-    if (pCount) *pCount = 0;
++    vogl_GetPhysicalDeviceSparseImageFormatProperties2(d, info, pCount, p);
+ }
+ 
+ // ── Расширения / слои ───────────────────────────────────────────────────
+@@ -510,25 +509,13 @@
+     return copy < src.size() ? VK_INCOMPLETE : VK_SUCCESS;
+ }
+ 
+-static VkExtensionProperties make_ext(const char* name, uint32_t spec) {
+-    VkExtensionProperties e{};
+-    std::snprintf(e.extensionName, sizeof(e.extensionName), "%s", name);
+-    e.specVersion = spec;
+-    return e;
+-}
+-
+ VkResult VKAPI_CALL vogl_EnumerateInstanceExtensionProperties(
+     const char* layer, uint32_t* pCount, VkExtensionProperties* p)
+ {
+     vogl_log_call(__func__);
+     if (!pCount) return VK_ERROR_INITIALIZATION_FAILED;
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    static const std::vector<VkExtensionProperties> exts = {
+-        make_ext(VK_KHR_SURFACE_EXTENSION_NAME, 25),
+-        make_ext(VK_KHR_XLIB_SURFACE_EXTENSION_NAME, 6),
+-        make_ext("VK_KHR_xcb_surface", 6),
+-        make_ext(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 2),
+-    };
++    const std::vector<VkExtensionProperties>& exts = vogl_instance_extension_list();
+     return fill_ext(exts, pCount, p);
+ }
+ 
+@@ -538,9 +525,7 @@
+     vogl_log_call(__func__);
+     if (!d || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+-    static const std::vector<VkExtensionProperties> exts = {
+-        make_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70),
+-    };
++    const std::vector<VkExtensionProperties>& exts = vogl_device_extension_list();
+     return fill_ext(exts, pCount, p);
+ }
+ 
+@@ -561,6 +546,6 @@
+ VkResult VKAPI_CALL vogl_EnumerateInstanceVersion(uint32_t* pVersion) {
+     vogl_log_call(__func__);
+     if (!pVersion) return VK_ERROR_INITIALIZATION_FAILED;
+-    *pVersion = VK_API_VERSION_1_0;
++    *pVersion = VOGL_API_VERSION;
+     return VK_SUCCESS;
+ }
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/pipeline.cpp VOGL_v0.2.1/pipeline.cpp
+--- VOGL_v0.2.0/pipeline.cpp	2026-12-11 19:36:20.000000000 +0000
++++ VOGL_v0.2.1/pipeline.cpp	2026-12-13 08:05:40.025986906 +0000
+@@ -458,6 +458,16 @@
+         auto* layout = vogl_from<VoglPipelineLayout>(ci.layout);
+         std::vector<VoglTexPair> pairs;
+         VoglTranslateContext tctx{layout, &dev->physical->caps, &pairs};
++        {
++            bool has_vs = false, has_tess_geom = false;
++            for (uint32_t s = 0; s < ci.stageCount; ++s) {
++                const VkShaderStageFlagBits st = ci.pStages[s].stage;
++                if (st == VK_SHADER_STAGE_VERTEX_BIT) has_vs = true;
++                if (st == VK_SHADER_STAGE_GEOMETRY_BIT || st == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT ||
++                    st == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) has_tess_geom = true;
++            }
++            tctx.inject_flip_y = has_vs && !has_tess_geom;
++        }
+         std::vector<VoglStageSource> sources;
+         std::string err;
+         bool ok = true;
+@@ -492,6 +502,7 @@
+         fill_fixed_state(pl, ci);
+         pl->vao = build_vao(pl, ci.pVertexInputState);
+         pl->base_instance_loc = glGetUniformLocation(program, "SPIRV_Cross_BaseInstance");
++        pl->flip_y_loc = glGetUniformLocation(program, "vogl_flip_y");
+         vogl_gl_check("CreateGraphicsPipelines");
+         pPipelines[n] = vogl_to<VkPipeline>(pl);
+     }
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/shader.cpp VOGL_v0.2.1/shader.cpp
+--- VOGL_v0.2.0/shader.cpp	2026-12-11 19:35:14.000000000 +0000
++++ VOGL_v0.2.1/shader.cpp	2026-12-13 08:05:40.024762623 +0000
+@@ -289,6 +289,18 @@
+     out->glsl = source;
+     spvc_context_destroy(sctx);
+ 
++    if (ctx.inject_flip_y && vk_stage == VK_SHADER_STAGE_VERTEX_BIT) {
++        // Переименовываем исходный main() и оборачиваем: после него y клип-координаты
++        // умножается на vogl_flip_y (+1 / -1, выставляется при применении viewport).
++        const std::string needle = "void main()";
++        const size_t pos = out->glsl.find(needle);
++        if (pos != std::string::npos) {
++            out->glsl.replace(pos, needle.size(), "void vogl_entry()");
++            out->glsl += "\nuniform float vogl_flip_y = 1.0;\n"
++                         "void main()\n{\n    vogl_entry();\n    gl_Position.y *= vogl_flip_y;\n}\n";
++        }
++    }
++
+     uint32_t h = 2166136261u;
+     for (char ch : out->glsl) { h ^= static_cast<uint8_t>(ch); h *= 16777619u; }
+     dump_glsl(stage_name(vk_stage), out->glsl, h);
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/shader.hpp VOGL_v0.2.1/shader.hpp
+--- VOGL_v0.2.0/shader.hpp	2026-12-11 09:21:04.000000000 +0000
++++ VOGL_v0.2.1/shader.hpp	2026-12-13 08:05:40.024372682 +0000
+@@ -16,6 +16,10 @@
+     const VoglGLCaps* caps = nullptr;
+     // Накопленные пары «image + sampler» программы (общие для всех стадий).
+     std::vector<VoglTexPair>* pairs = nullptr;
++    // Вершинный шейдер — последняя стадия перед растеризацией: добавить uniform
++    // vogl_flip_y (умножает gl_Position.y) для viewport с отрицательной высотой
++    // (VK_KHR_maintenance1 / Vulkan 1.1).
++    bool inject_flip_y = false;
+ };
+ 
+ // Транслирует одну стадию. Возвращает false и заполняет *error при ошибке.
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/tests/vogl_present_test.cpp VOGL_v0.2.1/tests/vogl_present_test.cpp
+--- VOGL_v0.2.0/tests/vogl_present_test.cpp	2026-12-12 19:03:18.000000000 +0000
++++ VOGL_v0.2.1/tests/vogl_present_test.cpp	2026-12-12 21:52:03.865987742 +0000
+@@ -18,7 +18,6 @@
+ #include <cstring>
+ #include <vector>
+ #include <unistd.h>
+-#include <dlfcn.h>
+ 
+ #include "tri.vert.spv.h"
+ #include "tri.frag.spv.h"
+@@ -65,94 +64,22 @@
+     VkSurfaceKHR surface;
+     CHECK(vkCreateXlibSurfaceKHR(instance, &sci, nullptr, &surface));
+ 
+-    // Прямой вызов ICD в обход Vulkan Loader.
+-    const char* icd_path = std::getenv("VOGL_ICD_LIBRARY");
+-    if (!icd_path) {
+-        std::fprintf(stderr, "[DIRECT ICD] VOGL_ICD_LIBRARY is not set\n");
+-        return 4;
+-    }
+-
+-    void* icd_handle = dlopen(icd_path, RTLD_NOW | RTLD_LOCAL);
+-    if (!icd_handle) {
+-        std::fprintf(stderr, "[DIRECT ICD] dlopen failed: %s\n", dlerror());
+-        return 4;
+-    }
+-
+-    auto icd_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+-        dlsym(icd_handle, "vk_icdGetInstanceProcAddr"));
+-
+-    std::printf("[DIRECT ICD] library=%s\n", icd_path);
+-    std::printf("[DIRECT ICD] GIPA=%p\n",
+-                reinterpret_cast<void*>(icd_gipa));
+-
+-    if (!icd_gipa) {
+-        std::fprintf(stderr, "[DIRECT ICD] GIPA symbol not found: %s\n", dlerror());
+-        return 4;
+-    }
+-
+-    VkInstance marker = reinterpret_cast<VkInstance>(
+-        static_cast<uintptr_t>(1));
+-
+-    auto direct_icd_fn =
+-        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+-            icd_gipa(marker, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+-
+-    std::printf("[DIRECT ICD] SurfaceSupport function=%p\n",
+-                reinterpret_cast<void*>(direct_icd_fn));
+-
+-    VkBool32 icd_supported = VK_FALSE;
+-    if (direct_icd_fn) {
+-        VkResult icd_result =
+-            direct_icd_fn(phys, 0, surface, &icd_supported);
+-
+-        std::printf("[DIRECT ICD] result=%d supported=%u\n",
+-                    static_cast<int>(icd_result), icd_supported);
+-    }
+-
+-    dlclose(icd_handle);
++    // Поддержка presentation — строго через Vulkan Loader (обход loader-а
++    // ничего не доказывает: он передаёт ICD другие handles, см. docs/AUDIT_RU.md).
+     uint32_t qcount = 0;
+     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcount, nullptr);
+-    std::printf("[DIAG] queue family count=%u\n", qcount);
+-
+-    VkQueueFamilyProperties qprops{};
+-    uint32_t qcapacity = 1;
+-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcapacity, &qprops);
+-    std::printf("[DIAG] queue[0] flags=0x%x count=%u\n",
+-                qprops.queueFlags, qprops.queueCount);
+-
+-    auto surface_support_fn =
+-        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+-            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+-
+-    std::printf("[DIAG] function pointer=%p\n",
+-                reinterpret_cast<void*>(surface_support_fn));
+-
+-    Dl_info loader_info{};
+-    if (surface_support_fn &&
+-        dladdr(reinterpret_cast<void*>(surface_support_fn), &loader_info)) {
+-        std::printf("[DIAG] pointer module=%s\n",
+-                    loader_info.dli_fname ? loader_info.dli_fname : "(null)");
+-        std::printf("[DIAG] pointer symbol=%s\n",
+-                    loader_info.dli_sname ? loader_info.dli_sname : "(unknown)");
+-        std::printf("[DIAG] symbol address=%p\n", loader_info.dli_saddr);
+-    } else {
+-        std::printf("[DIAG] dladdr failed\n");
+-    }
+-
+-    VkBool32 direct_supported = VK_FALSE;
+-    if (surface_support_fn) {
+-        VkResult direct_result =
+-            surface_support_fn(phys, 0, surface, &direct_supported);
+-        std::printf("[DIAG] direct result=%d supported=%u\n",
+-                    static_cast<int>(direct_result), direct_supported);
+-    }
++    std::printf("[WSI] queue families: %u\n", qcount);
+ 
+     VkBool32 supported = VK_FALSE;
+-    VkResult normal_result =
+-        vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, surface, &supported);
+-    std::printf("[DIAG] normal result=%d supported=%u\n",
+-                static_cast<int>(normal_result), supported);
+-    if (!supported) { std::fprintf(stderr, "очередь не поддерживает presentation\n"); return 3; }
++    const VkResult support_result = vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, surface, &supported);
++    std::printf("[WSI] SurfaceSupport(family 0) через Loader: result=%d supported=%u\n",
++                static_cast<int>(support_result), supported);
++    if (support_result < 0 || !supported) {
++        std::fprintf(stderr, "очередь не поддерживает presentation\n"
++                             "  Подсказка: ./vogl.sh wsi покажет сообщения loader-а, ./vogl.sh bisect — "
++                             "доходит ли вызов до ICD вообще.\n");
++        return 3;
++    }
+ 
+     float prio = 1.0f;
+     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/tests/vogl_wsi_probe.cpp VOGL_v0.2.1/tests/vogl_wsi_probe.cpp
+--- VOGL_v0.2.0/tests/vogl_wsi_probe.cpp	1970-01-01 00:00:00.000000000 +0000
++++ VOGL_v0.2.1/tests/vogl_wsi_probe.cpp	2026-12-12 21:52:17.879649527 +0000
+@@ -0,0 +1,139 @@
++// ─────────────────────────────────────────────────────────────────────────────
++// vogl_wsi_probe — проверка WSI СТРОГО через Vulkan Loader (без device/swapchain).
++//
++// Что проверяется (всё — публичные вызовы libvulkan, никаких dlopen на ICD):
++//   * инстанс с VK_KHR_surface + VK_KHR_xlib_surface;
++//   * vkGetPhysicalDeviceXlibPresentationSupportKHR;
++//   * vkCreateXlibSurfaceKHR / vkDestroySurfaceKHR;
++//   * vkGetPhysicalDeviceSurfaceSupportKHR для каждого семейства очередей;
++//   * capabilities / formats / present modes и их согласованность с окном.
++//
++// Коды возврата: 0 — всё прошло, 1 — ошибка, 77 — пропуск (нет DISPLAY).
++// Запуск: VK_DRIVER_FILES=<build>/icd_test/vogl_icd.json ./vogl_wsi_probe
++// Для диагностики loader-а: VK_LOADER_DEBUG=error,warn,driver
++// ─────────────────────────────────────────────────────────────────────────────
++
++#define VK_USE_PLATFORM_XLIB_KHR
++#include <vulkan/vulkan.h>
++#include <X11/Xlib.h>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static int g_fail = 0;
++#define EXPECT(cond, ...) do { if (!(cond)) { ++g_fail; std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
++    std::fprintf(stderr, __VA_ARGS__); std::fputc('\n', stderr); } } while (0)
++
++int main() {
++    Display* dpy = XOpenDisplay(nullptr);
++    if (!dpy) { std::fprintf(stderr, "SKIP: XOpenDisplay не удался (нет DISPLAY)\n"); return 77; }
++    const int screen = DefaultScreen(dpy);
++    const unsigned W = 320, H = 200;
++    Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, screen), 50, 50, W, H, 0,
++                                     BlackPixel(dpy, screen), BlackPixel(dpy, screen));
++    XSelectInput(dpy, win, StructureNotifyMask);
++    XMapWindow(dpy, win);
++    for (;;) { XEvent e; XNextEvent(dpy, &e); if (e.type == MapNotify) break; }
++
++    // 1. Расширения инстанса, видимые через loader.
++    uint32_t extCount = 0;
++    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
++    std::vector<VkExtensionProperties> exts(extCount);
++    vkEnumerateInstanceExtensionProperties(nullptr, &extCount, exts.data());
++    bool haveSurface = false, haveXlib = false;
++    for (auto& e : exts) {
++        if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) haveSurface = true;
++        if (!std::strcmp(e.extensionName, VK_KHR_XLIB_SURFACE_EXTENSION_NAME)) haveXlib = true;
++    }
++    std::printf("[WSI] instance extensions: %u (VK_KHR_surface=%d, VK_KHR_xlib_surface=%d)\n",
++                extCount, haveSurface, haveXlib);
++    EXPECT(haveSurface && haveXlib, "loader не отдаёт VK_KHR_surface/VK_KHR_xlib_surface");
++
++    const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.pApplicationName = "vogl_wsi_probe"; app.apiVersion = VK_API_VERSION_1_0;
++    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ici.pApplicationInfo = &app; ici.enabledExtensionCount = 2; ici.ppEnabledExtensionNames = instExt;
++    VkInstance instance = VK_NULL_HANDLE;
++    VkResult r = vkCreateInstance(&ici, nullptr, &instance);
++    if (r != VK_SUCCESS) { std::fprintf(stderr, "FAIL vkCreateInstance -> %d\n", r); return 1; }
++
++    uint32_t n = 1;
++    VkPhysicalDevice phys = VK_NULL_HANDLE;
++    r = vkEnumeratePhysicalDevices(instance, &n, &phys);
++    if (r < 0 || n == 0) { std::fprintf(stderr, "FAIL vkEnumeratePhysicalDevices -> %d (n=%u)\n", r, n); return 1; }
++    VkPhysicalDeviceProperties props{};
++    vkGetPhysicalDeviceProperties(phys, &props);
++    std::printf("[WSI] device: %s\n", props.deviceName);
++
++    uint32_t qn = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qn, nullptr);
++    EXPECT(qn >= 1, "нет семейств очередей");
++
++    // 2. Presentation support (instance-level, не требует поверхности).
++    const VisualID vid = XVisualIDFromVisual(DefaultVisual(dpy, screen));
++    for (uint32_t q = 0; q < qn; ++q) {
++        const VkBool32 ps = vkGetPhysicalDeviceXlibPresentationSupportKHR(phys, q, dpy, vid);
++        std::printf("[WSI] XlibPresentationSupport(family %u) = %u\n", q, ps);
++    }
++
++    // 3. Поверхность.
++    VkXlibSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
++    sci.dpy = dpy; sci.window = win;
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    r = vkCreateXlibSurfaceKHR(instance, &sci, nullptr, &surface);
++    std::printf("[WSI] vkCreateXlibSurfaceKHR -> %d\n", r);
++    if (r != VK_SUCCESS) { std::fprintf(stderr, "FAIL vkCreateXlibSurfaceKHR\n"); return 1; }
++
++    // 4. Поддержка presentation очередями — главный критерий.
++    bool anySupported = false;
++    for (uint32_t q = 0; q < qn; ++q) {
++        VkBool32 sup = VK_FALSE;
++        r = vkGetPhysicalDeviceSurfaceSupportKHR(phys, q, surface, &sup);
++        std::printf("[WSI] SurfaceSupport(family %u): result=%d supported=%u\n", q, r, sup);
++        EXPECT(r == VK_SUCCESS, "vkGetPhysicalDeviceSurfaceSupportKHR вернул %d", r);
++        anySupported = anySupported || sup;
++    }
++    EXPECT(anySupported, "ни одно семейство очередей не поддерживает presentation "
++                         "(если нигде в логе ICD нет строки 'SurfaceSupport:', вызов не дошёл до ICD — "
++                         "см. ./vogl.sh bisect)");
++
++    // 5. Capabilities / formats / present modes.
++    VkSurfaceCapabilitiesKHR caps{};
++    r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
++    EXPECT(r == VK_SUCCESS, "capabilities -> %d", r);
++    std::printf("[WSI] caps: images %u..%u, extent %ux%u, usage 0x%x\n", caps.minImageCount, caps.maxImageCount,
++                caps.currentExtent.width, caps.currentExtent.height, caps.supportedUsageFlags);
++    EXPECT(caps.currentExtent.width == W && caps.currentExtent.height == H,
++           "currentExtent %ux%u != размер окна %ux%u", caps.currentExtent.width, caps.currentExtent.height, W, H);
++    EXPECT(caps.minImageCount >= 1 && (caps.maxImageCount == 0 || caps.maxImageCount >= caps.minImageCount),
++           "некорректные minImageCount/maxImageCount");
++    EXPECT(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, "нет COLOR_ATTACHMENT в supportedUsageFlags");
++
++    uint32_t fn = 0;
++    r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fn, nullptr);
++    EXPECT(r == VK_SUCCESS && fn > 0, "formats: result=%d count=%u", r, fn);
++    std::vector<VkSurfaceFormatKHR> fmts(fn);
++    r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fn, fmts.data());
++    EXPECT(r == VK_SUCCESS, "formats(2) -> %d", r);
++    for (auto& f : fmts) std::printf("[WSI] format %d colorspace %d\n", static_cast<int>(f.format), static_cast<int>(f.colorSpace));
++
++    uint32_t pn = 0;
++    r = vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pn, nullptr);
++    EXPECT(r == VK_SUCCESS && pn > 0, "present modes: result=%d count=%u", r, pn);
++    std::vector<VkPresentModeKHR> modes(pn);
++    r = vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pn, modes.data());
++    bool fifo = false;
++    for (auto m : modes) { std::printf("[WSI] present mode %d\n", static_cast<int>(m)); fifo = fifo || m == VK_PRESENT_MODE_FIFO_KHR; }
++    EXPECT(fifo, "FIFO обязателен по спецификации");
++
++    vkDestroySurfaceKHR(instance, surface, nullptr);
++    vkDestroyInstance(instance, nullptr);
++    XDestroyWindow(dpy, win);
++    XCloseDisplay(dpy);
++
++    if (g_fail) { std::printf("vogl_wsi_probe: FAILED (%d проверок)\n", g_fail); return 1; }
++    std::printf("vogl_wsi_probe: OK\n");
++    return 0;
++}
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vogl.sh VOGL_v0.2.1/vogl.sh
+--- VOGL_v0.2.0/vogl.sh	2026-12-12 00:40:22.000000000 +0000
++++ VOGL_v0.2.1/vogl.sh	2026-12-13 02:44:11.176810581 +0000
+@@ -9,8 +9,8 @@
+ 
+ PKGS=(gcc make cmake ninja pkgconf vulkan-headers vulkan-icd-loader libglvnd libx11 libxext spirv-cross glslang mesa mesa-utils vulkan-tools)
+ 
+-say() { printf '\n\033[1;36m[VOGL]\033[0m %s\n' "$*"; }
+-fail() { printf '\n\033[1;31m[VOGL ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
++say() { printf '\n\033[1;36m[VulkBridge]\033[0m %s\n' "$*"; }
++fail() { printf '\n\033[1;31m[VulkBridge ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+ 
+ check_arch() {
+   [[ -r /etc/arch-release ]] || fail "Этот автоматизатор рассчитан на Arch Linux."
+@@ -90,7 +90,7 @@
+   stamp="$(date +%Y%m%d_%H%M%S)"
+   out="$REPORT_DIR/vogl_report_${stamp}.txt"
+   {
+-    echo "VOGL diagnostic report"
++    echo "VulkBridge diagnostic report"
+     echo "Generated: $(date --iso-8601=seconds)"
+     echo "Project: $ROOT"
+     echo
+@@ -146,6 +146,24 @@
+     "$BUILD_DIR/$bin" "$@"
+ }
+ 
++# WSI строго через loader, с полной диагностикой (лог: logs/wsi.log).
++run_wsi() {
++  [[ -x "$BUILD_DIR/vogl_wsi_probe" ]] || fail "Не найден vogl_wsi_probe. Сначала ./vogl.sh build."
++  say "WSI через Vulkan Loader; лог: $LOG_DIR/wsi.log"
++  set +e
++  VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" \
++  VK_ICD_FILENAMES="$BUILD_DIR/icd_test/vogl_icd.json" \
++  VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-error,warn,driver}" \
++  VOGL_LOG_LEVEL=3 VOGL_LOG_CALLS=1 \
++    "$BUILD_DIR/vogl_wsi_probe" 2>&1 | tee "$LOG_DIR/wsi.log"
++  local rc=${PIPESTATUS[0]}
++  set -e
++  if ! grep -q "SurfaceSupport:" "$LOG_DIR/wsi.log"; then
++    say "В логе нет строки 'SurfaceSupport:' от ICD → вызов loader-а НЕ дошёл до VulkBridge. Запусти ./vogl.sh bisect."
++  fi
++  return "$rc"
++}
++
+ run_probe() {
+   [[ -x "$BUILD_DIR/vogl_probe" ]] || fail "Сначала запусти ./vogl.sh build."
+   VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" \
+@@ -170,6 +188,8 @@
+   probe      Запустить диагностическую Vulkan-программу вручную
+   render     Offscreen-тесты рендера (треугольник, текстура, compute)
+   present    Тест окна/swapchain (3 секунды, нужен DISPLAY)
++  wsi        WSI строго через Vulkan Loader + подробный лог (logs/wsi.log)
++  bisect     Эталонный mock-ICD: loader виноват или VulkBridge? (нужен только gcc)
+   vulkaninfo vulkaninfo --summary через изолированный ICD
+   game       Запустить приложение через ICD: ./vogl.sh game <команда...>
+   report     Создать диагностический отчёт для отправки в ChatGPT
+@@ -185,6 +205,8 @@
+   probe) run_probe ;;
+   render) run_bin vogl_render_test ;;
+   present) run_bin vogl_present_test ;;
++  wsi) run_wsi ;;
++  bisect) "$ROOT/tools/loader_bisect/run.sh" ;;
+   vulkaninfo)
+     VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" VK_ICD_FILENAMES="$BUILD_DIR/icd_test/vogl_icd.json" \
+       vulkaninfo --summary ;;
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vogl_common.hpp VOGL_v0.2.1/vogl_common.hpp
+--- VOGL_v0.2.0/vogl_common.hpp	2026-12-10 23:47:18.000000000 +0000
++++ VOGL_v0.2.1/vogl_common.hpp	2026-12-13 08:04:59.385468873 +0000
+@@ -60,6 +60,7 @@
+ #include <string_view>
+ #include <type_traits>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <variant>
+ #include <vector>
+ #include <pthread.h>
+@@ -67,7 +68,7 @@
+ #define VOGL_EXPORT __attribute__((visibility("default")))
+ 
+ #define VOGL_DRIVER_VERSION VK_MAKE_VERSION(0, 2, 0)
+-#define VOGL_API_VERSION    VK_API_VERSION_1_0
++#define VOGL_API_VERSION    VK_API_VERSION_1_1
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+ // Логирование (logger.cpp)
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vogl_icd.json.in VOGL_v0.2.1/vogl_icd.json.in
+--- VOGL_v0.2.0/vogl_icd.json.in	2026-12-10 23:47:06.000000000 +0000
++++ VOGL_v0.2.1/vogl_icd.json.in	2026-12-13 08:04:59.385633389 +0000
+@@ -2,6 +2,6 @@
+     "file_format_version": "1.0.0",
+     "ICD": {
+         "library_path": "@ICD_TEST_DIR@/VkICD_opengl.so",
+-        "api_version": "1.0.0"
++        "api_version": "1.1.0"
+     }
+ }
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vogl_objects.hpp VOGL_v0.2.1/vogl_objects.hpp
+--- VOGL_v0.2.0/vogl_objects.hpp	2026-12-11 19:43:18.000000000 +0000
++++ VOGL_v0.2.1/vogl_objects.hpp	2026-12-13 08:05:40.025126631 +0000
+@@ -104,6 +104,8 @@
+     bool owns_dpy = false;
+     Display* qdpy = nullptr;            // отдельное соединение для запросов к окнам
+     std::mutex q_mutex;                 // сериализует вызовы Xlib на qdpy
++    std::mutex surf_mutex;              // защищает surfaces
++    std::unordered_set<const void*> surfaces;   // VkSurfaceKHR, созданные ICD (vkCreateXlibSurfaceKHR)
+     std::vector<VoglPhysicalDevice*> physical_devices;
+     bool ext_surface = false;
+     bool ext_xlib = false;
+@@ -418,6 +420,7 @@
+     std::vector<VkVertexInputBindingDescription> vertex_bindings;
+     bool uses_push_constants = false;
+     GLint base_instance_loc = -1;     // uniform SPIRV_Cross_BaseInstance (если есть)
++    GLint flip_y_loc = -1;            // uniform vogl_flip_y (есть, если VS — последняя стадия)
+ };
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vulkan11.cpp VOGL_v0.2.1/vulkan11.cpp
+--- VOGL_v0.2.0/vulkan11.cpp	1970-01-01 00:00:00.000000000 +0000
++++ VOGL_v0.2.1/vulkan11.cpp	2026-12-13 08:04:31.238970590 +0000
+@@ -0,0 +1,588 @@
++// ─────────────────────────────────────────────────────────────────────────────
++// vulkan11.cpp — ядро Vulkan 1.1 и родственные KHR-расширения:
++//   * VK_KHR_get_physical_device_properties2 / Vulkan 1.1 *2-функции с учётом pNext-цепочек;
++//   * VK_KHR_get_memory_requirements2, bind_memory2, dedicated_allocation, maintenance1/2/3;
++//   * VK_KHR_descriptor_update_template, VK_KHR_device_group(_creation) (одно устройство);
++//   * VK_KHR_get_surface_capabilities2, vkAcquireNextImage2KHR.
++//
++// Принципы: pNext-структуры, которых мы не знаем, пропускаются (по спецификации);
++// известные заполняются ЧЕСТНЫМИ значениями — фичи, которых нет, возвращаются false.
++// ─────────────────────────────────────────────────────────────────────────────
++
++#include "gl_context.hpp"
++#include "formats.hpp"
++#include "vulkan11.hpp"
++#include <algorithm>
++
++// Функции, реализованные в других файлах.
++VOGL_DECL(BindBufferMemory);
++VOGL_DECL(BindImageMemory);
++VOGL_DECL(GetBufferMemoryRequirements);
++VOGL_DECL(GetImageMemoryRequirements);
++VOGL_DECL(GetDeviceQueue);
++VOGL_DECL(UpdateDescriptorSets);
++VOGL_DECL(CmdDispatch);
++VOGL_DECL(GetPhysicalDeviceFormatProperties);
++VOGL_DECL(GetPhysicalDeviceImageFormatProperties);
++VOGL_DECL(GetPhysicalDeviceSurfaceCapabilitiesKHR);
++VOGL_DECL(GetPhysicalDeviceSurfaceFormatsKHR);
++VOGL_DECL(AcquireNextImageKHR);
++
++namespace {
++
++VoglPhysicalDevice* phys_of(VkPhysicalDevice d) { return vogl_from<VoglPhysicalDevice>(d); }
++
++// ── Таблицы расширений ──────────────────────────────────────────────────
++VkExtensionProperties ext(const char* name, uint32_t spec) {
++    VkExtensionProperties e{};
++    std::snprintf(e.extensionName, sizeof(e.extensionName), "%s", name);
++    e.specVersion = spec;
++    return e;
++}
++
++bool contains(const std::vector<VkExtensionProperties>& v, const char* name) {
++    for (const auto& e : v) if (!std::strcmp(e.extensionName, name)) return true;
++    return false;
++}
++
++} // namespace
++
++const std::vector<VkExtensionProperties>& vogl_instance_extension_list() {
++    static const std::vector<VkExtensionProperties> v = {
++        ext("VK_KHR_surface", 25),
++        ext("VK_KHR_xlib_surface", 6),
++        ext("VK_KHR_xcb_surface", 6),
++        ext("VK_KHR_get_physical_device_properties2", 2),
++        ext("VK_KHR_get_surface_capabilities2", 1),
++        ext("VK_KHR_device_group_creation", 1),
++    };
++    return v;
++}
++
++const std::vector<VkExtensionProperties>& vogl_device_extension_list() {
++    static const std::vector<VkExtensionProperties> v = {
++        ext("VK_KHR_swapchain", 70),
++        ext("VK_KHR_maintenance1", 2),
++        ext("VK_KHR_maintenance2", 1),
++        ext("VK_KHR_maintenance3", 1),
++        ext("VK_KHR_dedicated_allocation", 3),
++        ext("VK_KHR_get_memory_requirements2", 1),
++        ext("VK_KHR_bind_memory2", 1),
++        ext("VK_KHR_descriptor_update_template", 1),
++        ext("VK_KHR_sampler_mirror_clamp_to_edge", 3),
++        ext("VK_KHR_storage_buffer_storage_class", 1),
++        ext("VK_KHR_relaxed_block_layout", 1),
++        ext("VK_KHR_device_group", 4),
++    };
++    return v;
++}
++
++bool vogl_instance_extension_supported(const char* name) { return name && contains(vogl_instance_extension_list(), name); }
++bool vogl_device_extension_supported(const char* name) { return name && contains(vogl_device_extension_list(), name); }
++
++// ── Фичи ядра 1.1 в цепочке CreateDevice ────────────────────────────────
++bool vogl_is_core11_feature_struct(VkStructureType t) {
++    switch (t) {
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES:
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES:
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES:
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES:
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool vogl_core11_features_supported(const VkBaseInStructure* node, const char** what) {
++    auto bad = [&](const char* n) { if (what) *what = n; return false; };
++    switch (node->sType) {
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
++        const auto* f = reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(node);
++        if (f->multiview) return bad("multiview");
++        if (f->multiviewGeometryShader) return bad("multiviewGeometryShader");
++        if (f->multiviewTessellationShader) return bad("multiviewTessellationShader");
++        return true;
++    }
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
++        const auto* f = reinterpret_cast<const VkPhysicalDevice16BitStorageFeatures*>(node);
++        if (f->storageBuffer16BitAccess) return bad("storageBuffer16BitAccess");
++        if (f->uniformAndStorageBuffer16BitAccess) return bad("uniformAndStorageBuffer16BitAccess");
++        if (f->storagePushConstant16) return bad("storagePushConstant16");
++        if (f->storageInputOutput16) return bad("storageInputOutput16");
++        return true;
++    }
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
++        const auto* f = reinterpret_cast<const VkPhysicalDeviceVariablePointersFeatures*>(node);
++        if (f->variablePointersStorageBuffer) return bad("variablePointersStorageBuffer");
++        if (f->variablePointers) return bad("variablePointers");
++        return true;
++    }
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES:
++        return reinterpret_cast<const VkPhysicalDeviceProtectedMemoryFeatures*>(node)->protectedMemory ? bad("protectedMemory") : true;
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES:
++        return reinterpret_cast<const VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(node)->samplerYcbcrConversion ? bad("samplerYcbcrConversion") : true;
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
++        return reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(node)->shaderDrawParameters ? bad("shaderDrawParameters") : true;
++    default:
++        return true;
++    }
++}
++
++// ═════════════════════════════════════════════════════════════════════════════
++// Physical device *2
++// ═════════════════════════════════════════════════════════════════════════════
++
++void VKAPI_CALL vogl_GetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysicalDeviceProperties2* p) {
++    vogl_log_call(__func__);
++    if (!d || !p) return;
++    const VoglPhysicalDevice* phys = phys_of(d);
++    p->properties = phys->properties;
++
++    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
++        switch (n->sType) {
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
++            // Subgroup-операции не поддерживаются: честно сообщаем «нет».
++            auto* s = reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(n);
++            s->subgroupSize = 1;
++            s->supportedStages = 0;
++            s->supportedOperations = 0;
++            s->quadOperationsInAllStages = VK_FALSE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES:
++            reinterpret_cast<VkPhysicalDevicePointClippingProperties*>(n)->pointClippingBehavior =
++                VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
++            auto* s = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties*>(n);
++            s->maxPerSetDescriptors = 1u << 20;
++            s->maxMemoryAllocationSize = std::max<VkDeviceSize>(phys->memory.memoryHeaps[0].size, 1u << 20);
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
++            auto* s = reinterpret_cast<VkPhysicalDeviceIDProperties*>(n);
++            std::memset(s->deviceUUID, 0, VK_UUID_SIZE);
++            std::memset(s->driverUUID, 0, VK_UUID_SIZE);
++            std::memset(s->deviceLUID, 0, VK_LUID_SIZE);
++            // deviceUUID: vendor/device + хэш строки GL; driverUUID: тег VulkBridge.
++            const uint32_t ids[2] = {phys->properties.vendorID, phys->properties.deviceID};
++            std::memcpy(s->deviceUUID, ids, sizeof ids);
++            std::memcpy(s->deviceUUID + 8, phys->properties.pipelineCacheUUID, 8);
++            std::memcpy(s->driverUUID, "VulkBridge", 10);
++            s->deviceNodeMask = 0;
++            s->deviceLUIDValid = VK_FALSE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {
++            auto* s = reinterpret_cast<VkPhysicalDeviceMultiviewProperties*>(n);
++            s->maxMultiviewViewCount = 0;
++            s->maxMultiviewInstanceIndex = 0;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES:
++            reinterpret_cast<VkPhysicalDeviceProtectedMemoryProperties*>(n)->protectedNoFault = VK_FALSE;
++            break;
++        default:
++            break;   // неизвестная структура — по спецификации пропускаем
++        }
++    }
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2* p) {
++    vogl_log_call(__func__);
++    if (!d || !p) return;
++    p->features = phys_of(d)->features;
++
++    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
++        switch (n->sType) {
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
++            auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(n);
++            f->multiview = f->multiviewGeometryShader = f->multiviewTessellationShader = VK_FALSE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
++            auto* f = reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(n);
++            f->storageBuffer16BitAccess = f->uniformAndStorageBuffer16BitAccess =
++                f->storagePushConstant16 = f->storageInputOutput16 = VK_FALSE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
++            auto* f = reinterpret_cast<VkPhysicalDeviceVariablePointersFeatures*>(n);
++            f->variablePointersStorageBuffer = f->variablePointers = VK_FALSE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES:
++            reinterpret_cast<VkPhysicalDeviceProtectedMemoryFeatures*>(n)->protectedMemory = VK_FALSE;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES:
++            reinterpret_cast<VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(n)->samplerYcbcrConversion = VK_FALSE;
++            break;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
++            reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(n)->shaderDrawParameters = VK_FALSE;
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice d, VkFormat format, VkFormatProperties2* p) {
++    vogl_log_call(__func__);
++    if (d && p) p->formatProperties = vogl_format_properties(phys_of(d), format);
++}
++
++VkResult VKAPI_CALL vogl_GetPhysicalDeviceImageFormatProperties2(
++    VkPhysicalDevice d, const VkPhysicalDeviceImageFormatInfo2* info, VkImageFormatProperties2* p)
++{
++    vogl_log_call(__func__);
++    if (!d || !info || !p) return VK_ERROR_INITIALIZATION_FAILED;
++
++    // Внешняя память (dma-buf, opaque fd) не поддерживается.
++    for (auto* n = static_cast<const VkBaseInStructure*>(info->pNext); n; n = n->pNext) {
++        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
++            reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo*>(n)->handleType != 0)
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    }
++    const VkResult r = vogl_GetPhysicalDeviceImageFormatProperties(
++        d, info->format, info->type, info->tiling, info->usage, info->flags, &p->imageFormatProperties);
++    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
++        if (n->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES)
++            reinterpret_cast<VkExternalImageFormatProperties*>(n)->externalMemoryProperties = {};
++    }
++    return r;
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceQueueFamilyProperties2(
++    VkPhysicalDevice d, uint32_t* pCount, VkQueueFamilyProperties2* p)
++{
++    vogl_log_call(__func__);
++    if (!d || !pCount) return;
++    if (!p) { *pCount = 1; return; }
++    if (*pCount >= 1) { p[0].queueFamilyProperties = phys_of(d)->queue_family; *pCount = 1; }
++    else *pCount = 0;
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties2* p) {
++    vogl_log_call(__func__);
++    if (d && p) p->memoryProperties = phys_of(d)->memory;
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceSparseImageFormatProperties2(
++    VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2*, uint32_t* pCount, VkSparseImageFormatProperties2*)
++{
++    vogl_log_call(__func__);
++    if (pCount) *pCount = 0;    // sparse не поддерживается
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceExternalBufferProperties(
++    VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo*, VkExternalBufferProperties* p)
++{
++    vogl_log_call(__func__);
++    if (p) p->externalMemoryProperties = {};      // ни один тип внешней памяти не поддержан
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceExternalFenceProperties(
++    VkPhysicalDevice, const VkPhysicalDeviceExternalFenceInfo*, VkExternalFenceProperties* p)
++{
++    vogl_log_call(__func__);
++    if (!p) return;
++    p->exportFromImportedHandleTypes = 0;
++    p->compatibleHandleTypes = 0;
++    p->externalFenceFeatures = 0;
++}
++
++void VKAPI_CALL vogl_GetPhysicalDeviceExternalSemaphoreProperties(
++    VkPhysicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo*, VkExternalSemaphoreProperties* p)
++{
++    vogl_log_call(__func__);
++    if (!p) return;
++    p->exportFromImportedHandleTypes = 0;
++    p->compatibleHandleTypes = 0;
++    p->externalSemaphoreFeatures = 0;
++}
++
++VkResult VKAPI_CALL vogl_EnumeratePhysicalDeviceGroups(
++    VkInstance instance, uint32_t* pCount, VkPhysicalDeviceGroupProperties* p)
++{
++    vogl_log_call(__func__);
++    if (!instance || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
++    auto* inst = vogl_from<VoglInstance>(instance);
++    const uint32_t total = static_cast<uint32_t>(inst->physical_devices.size());
++    if (!p) { *pCount = total; return VK_SUCCESS; }
++    const uint32_t n = std::min(*pCount, total);
++    for (uint32_t i = 0; i < n; ++i) {
++        p[i].physicalDeviceCount = 1;
++        std::memset(p[i].physicalDevices, 0, sizeof(p[i].physicalDevices));
++        p[i].physicalDevices[0] = vogl_to<VkPhysicalDevice>(inst->physical_devices[i]);
++        p[i].subsetAllocation = VK_FALSE;
++    }
++    *pCount = n;
++    return n < total ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++// ═════════════════════════════════════════════════════════════════════════════
++// VK_KHR_get_surface_capabilities2
++// ═════════════════════════════════════════════════════════════════════════════
++
++VkResult VKAPI_CALL vogl_GetPhysicalDeviceSurfaceCapabilities2KHR(
++    VkPhysicalDevice d, const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* p)
++{
++    vogl_log_call(__func__);
++    if (!d || !info || !p) return VK_ERROR_INITIALIZATION_FAILED;
++    return vogl_GetPhysicalDeviceSurfaceCapabilitiesKHR(d, info->surface, &p->surfaceCapabilities);
++}
++
++VkResult VKAPI_CALL vogl_GetPhysicalDeviceSurfaceFormats2KHR(
++    VkPhysicalDevice d, const VkPhysicalDeviceSurfaceInfo2KHR* info, uint32_t* pCount, VkSurfaceFormat2KHR* p)
++{
++    vogl_log_call(__func__);
++    if (!d || !info || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
++    uint32_t total = 0;
++    VkResult r = vogl_GetPhysicalDeviceSurfaceFormatsKHR(d, info->surface, &total, nullptr);
++    if (r != VK_SUCCESS) return r;
++    if (!p) { *pCount = total; return VK_SUCCESS; }
++    std::vector<VkSurfaceFormatKHR> tmp(total);
++    r = vogl_GetPhysicalDeviceSurfaceFormatsKHR(d, info->surface, &total, tmp.data());
++    if (r < 0) return r;
++    const uint32_t n = std::min(*pCount, total);
++    for (uint32_t i = 0; i < n; ++i) p[i].surfaceFormat = tmp[i];
++    *pCount = n;
++    return n < total ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL vogl_AcquireNextImage2KHR(
++    VkDevice device, const VkAcquireNextImageInfoKHR* info, uint32_t* pImageIndex)
++{
++    vogl_log_call(__func__);
++    if (!device || !info || !pImageIndex) return VK_ERROR_INITIALIZATION_FAILED;
++    return vogl_AcquireNextImageKHR(device, info->swapchain, info->timeout, info->semaphore, info->fence, pImageIndex);
++}
++
++// ═════════════════════════════════════════════════════════════════════════════
++// Память: *2, dedicated allocation, bind_memory2
++// ═════════════════════════════════════════════════════════════════════════════
++
++namespace {
++void fill_dedicated(VkMemoryRequirements2* p) {
++    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
++        if (n->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
++            auto* d = reinterpret_cast<VkMemoryDedicatedRequirements*>(n);
++            d->prefersDedicatedAllocation = VK_FALSE;   // GL не выигрывает от dedicated-аллокаций
++            d->requiresDedicatedAllocation = VK_FALSE;
++        }
++    }
++}
++} // namespace
++
++void VKAPI_CALL vogl_GetBufferMemoryRequirements2(
++    VkDevice device, const VkBufferMemoryRequirementsInfo2* info, VkMemoryRequirements2* p)
++{
++    vogl_log_call(__func__);
++    if (!device || !info || !p) return;
++    vogl_GetBufferMemoryRequirements(device, info->buffer, &p->memoryRequirements);
++    fill_dedicated(p);
++}
++
++void VKAPI_CALL vogl_GetImageMemoryRequirements2(
++    VkDevice device, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* p)
++{
++    vogl_log_call(__func__);
++    if (!device || !info || !p) return;
++    vogl_GetImageMemoryRequirements(device, info->image, &p->memoryRequirements);
++    fill_dedicated(p);
++}
++
++void VKAPI_CALL vogl_GetImageSparseMemoryRequirements2(
++    VkDevice, const VkImageSparseMemoryRequirementsInfo2*, uint32_t* pCount, VkSparseImageMemoryRequirements2*)
++{
++    vogl_log_call(__func__);
++    if (pCount) *pCount = 0;
++}
++
++VkResult VKAPI_CALL vogl_BindBufferMemory2(VkDevice device, uint32_t count, const VkBindBufferMemoryInfo* infos) {
++    vogl_log_call(__func__);
++    if (!device || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
++    for (uint32_t i = 0; i < count; ++i) {
++        const VkResult r = vogl_BindBufferMemory(device, infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
++        if (r != VK_SUCCESS) return r;
++    }
++    return VK_SUCCESS;
++}
++
++VkResult VKAPI_CALL vogl_BindImageMemory2(VkDevice device, uint32_t count, const VkBindImageMemoryInfo* infos) {
++    vogl_log_call(__func__);
++    if (!device || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
++    for (uint32_t i = 0; i < count; ++i) {
++        // Привязка к swapchain-изображению (VkBindImageMemorySwapchainInfoKHR) и
++        // multi-planar изображения не поддерживаются.
++        for (auto* n = static_cast<const VkBaseInStructure*>(infos[i].pNext); n; n = n->pNext) {
++            if (n->sType == VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR ||
++                n->sType == VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO) {
++                vogl_log_warn("vkBindImageMemory2: pNext sType=%d не поддерживается", static_cast<int>(n->sType));
++                return VK_ERROR_FEATURE_NOT_PRESENT;
++            }
++        }
++        const VkResult r = vogl_BindImageMemory(device, infos[i].image, infos[i].memory, infos[i].memoryOffset);
++        if (r != VK_SUCCESS) return r;
++    }
++    return VK_SUCCESS;
++}
++
++// ═════════════════════════════════════════════════════════════════════════════
++// Прочее ядро 1.1 / maintenance*
++// ═════════════════════════════════════════════════════════════════════════════
++
++// Пулы команд у нас не удерживают освобождаемую память драйвера: trim — подсказка,
++// и отсутствие действия здесь корректно.
++void VKAPI_CALL vogl_TrimCommandPool(VkDevice, VkCommandPool, VkCommandPoolTrimFlags) {
++    vogl_log_call(__func__);
++}
++
++void VKAPI_CALL vogl_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* pQueue) {
++    vogl_log_call(__func__);
++    if (!device || !info || !pQueue) return;
++    *pQueue = VK_NULL_HANDLE;
++    if (info->flags != 0) return;     // protected-очередей нет
++    vogl_GetDeviceQueue(device, info->queueFamilyIndex, info->queueIndex, pQueue);
++}
++
++void VKAPI_CALL vogl_GetDescriptorSetLayoutSupport(
++    VkDevice, const VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport* p)
++{
++    vogl_log_call(__func__);
++    if (p) p->supported = VK_TRUE;    // CreateDescriptorSetLayout не имеет ограничений, кроме памяти
++}
++
++VkResult VKAPI_CALL vogl_CreateSamplerYcbcrConversion(
++    VkDevice, const VkSamplerYcbcrConversionCreateInfo*, const VkAllocationCallbacks*, VkSamplerYcbcrConversion* p)
++{
++    vogl_log_call(__func__);
++    if (p) *p = VK_NULL_HANDLE;
++    vogl_log_warn("vkCreateSamplerYcbcrConversion: samplerYcbcrConversion не поддерживается");
++    return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++void VKAPI_CALL vogl_DestroySamplerYcbcrConversion(VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*) {
++    vogl_log_call(__func__);
++}
++
++void VKAPI_CALL vogl_GetDeviceGroupPeerMemoryFeatures(
++    VkDevice, uint32_t, uint32_t, uint32_t, VkPeerMemoryFeatureFlags* p)
++{
++    vogl_log_call(__func__);
++    if (p) *p = 0;       // единственное устройство в группе: peer-доступа нет
++}
++
++// Device mask допустим только при device group из нескольких устройств;
++// с одним устройством mask == 1 и команда ничего не меняет.
++void VKAPI_CALL vogl_CmdSetDeviceMask(VkCommandBuffer, uint32_t) {
++    vogl_log_call(__func__);
++}
++
++void VKAPI_CALL vogl_CmdDispatchBase(
++    VkCommandBuffer cb, uint32_t bx, uint32_t by, uint32_t bz, uint32_t x, uint32_t y, uint32_t z)
++{
++    vogl_log_call(__func__);
++    if (bx || by || bz) {
++        // gl_WorkGroupID с ненулевой базой в GL не выразить без перекомпиляции шейдера.
++        vogl_log_warn("vkCmdDispatchBase: ненулевой baseGroup (%u,%u,%u) не поддерживается — dispatch пропущен", bx, by, bz);
++        return;
++    }
++    vogl_CmdDispatch(cb, x, y, z);
++}
++
++// ═════════════════════════════════════════════════════════════════════════════
++// VK_KHR_descriptor_update_template
++// ═════════════════════════════════════════════════════════════════════════════
++
++struct VoglDescriptorUpdateTemplate {
++    std::vector<VkDescriptorUpdateTemplateEntry> entries;
++};
++
++VkResult VKAPI_CALL vogl_CreateDescriptorUpdateTemplate(
++    VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* ci, const VkAllocationCallbacks*,
++    VkDescriptorUpdateTemplate* pTemplate)
++{
++    vogl_log_call(__func__);
++    if (!device || !ci || !pTemplate) return VK_ERROR_INITIALIZATION_FAILED;
++    *pTemplate = VK_NULL_HANDLE;
++    if (ci->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) {
++        vogl_log_warn("vkCreateDescriptorUpdateTemplate: push-descriptor шаблоны не поддерживаются");
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++    }
++    auto* t = new (std::nothrow) VoglDescriptorUpdateTemplate();
++    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    t->entries.assign(ci->pDescriptorUpdateEntries, ci->pDescriptorUpdateEntries + ci->descriptorUpdateEntryCount);
++    *pTemplate = vogl_to<VkDescriptorUpdateTemplate>(t);
++    return VK_SUCCESS;
++}
++
++void VKAPI_CALL vogl_DestroyDescriptorUpdateTemplate(
++    VkDevice, VkDescriptorUpdateTemplate tmpl, const VkAllocationCallbacks*)
++{
++    vogl_log_call(__func__);
++    delete reinterpret_cast<VoglDescriptorUpdateTemplate*>(tmpl);
++}
++
++void VKAPI_CALL vogl_UpdateDescriptorSetWithTemplate(
++    VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate tmpl, const void* data)
++{
++    vogl_log_call(__func__);
++    if (!device || !set || !tmpl || !data) return;
++    const auto* t = reinterpret_cast<const VoglDescriptorUpdateTemplate*>(tmpl);
++    const auto* base = static_cast<const uint8_t*>(data);
++    const size_t n = t->entries.size();
++
++    std::vector<VkWriteDescriptorSet> writes(n);
++    std::vector<std::vector<VkDescriptorImageInfo>> images(n);
++    std::vector<std::vector<VkDescriptorBufferInfo>> buffers(n);
++    std::vector<std::vector<VkBufferView>> views(n);
++
++    for (size_t i = 0; i < n; ++i) {
++        const auto& e = t->entries[i];
++        VkWriteDescriptorSet& w = writes[i];
++        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++        w.dstSet = set;
++        w.dstBinding = e.dstBinding;
++        w.dstArrayElement = e.dstArrayElement;
++        w.descriptorCount = e.descriptorCount;
++        w.descriptorType = e.descriptorType;
++
++        switch (e.descriptorType) {
++        case VK_DESCRIPTOR_TYPE_SAMPLER:
++        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++            images[i].resize(e.descriptorCount);
++            for (uint32_t j = 0; j < e.descriptorCount; ++j)
++                std::memcpy(&images[i][j], base + e.offset + static_cast<size_t>(j) * e.stride, sizeof(VkDescriptorImageInfo));
++            w.pImageInfo = images[i].data();
++            break;
++        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++            views[i].resize(e.descriptorCount);
++            for (uint32_t j = 0; j < e.descriptorCount; ++j)
++                std::memcpy(&views[i][j], base + e.offset + static_cast<size_t>(j) * e.stride, sizeof(VkBufferView));
++            w.pTexelBufferView = views[i].data();
++            break;
++        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
++        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
++            buffers[i].resize(e.descriptorCount);
++            for (uint32_t j = 0; j < e.descriptorCount; ++j)
++                std::memcpy(&buffers[i][j], base + e.offset + static_cast<size_t>(j) * e.stride, sizeof(VkDescriptorBufferInfo));
++            w.pBufferInfo = buffers[i].data();
++            break;
++        default:
++            vogl_log_warn("UpdateDescriptorSetWithTemplate: тип дескриптора %d не поддерживается",
++                           static_cast<int>(e.descriptorType));
++            w.descriptorCount = 0;
++            break;
++        }
++    }
++    vogl_UpdateDescriptorSets(device, static_cast<uint32_t>(n), writes.data(), 0, nullptr);
++}
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/vulkan11.hpp VOGL_v0.2.1/vulkan11.hpp
+--- VOGL_v0.2.0/vulkan11.hpp	1970-01-01 00:00:00.000000000 +0000
++++ VOGL_v0.2.1/vulkan11.hpp	2026-12-13 08:04:27.949889028 +0000
+@@ -0,0 +1,18 @@
++#pragma once
++#include "vogl_objects.hpp"
++
++// ─────────────────────────────────────────────────────────────────────────────
++// vulkan11.hpp — общие таблицы расширений и проверки pNext-структур Vulkan 1.1
++// ─────────────────────────────────────────────────────────────────────────────
++
++// Расширения, которые VulkBridge объявляет (и принимает при создании).
++const std::vector<VkExtensionProperties>& vogl_instance_extension_list();
++const std::vector<VkExtensionProperties>& vogl_device_extension_list();
++bool vogl_instance_extension_supported(const char* name);
++bool vogl_device_extension_supported(const char* name);
++
++// true, если sType — структура фич ядра 1.1, которую CreateDevice обязан понимать.
++bool vogl_is_core11_feature_struct(VkStructureType type);
++// false, если приложение включает фичу, которой нет (multiview, 16-bit storage, ...).
++// *what получает имя первой неподдерживаемой фичи.
++bool vogl_core11_features_supported(const VkBaseInStructure* node, const char** what);
+diff -ruN '--exclude=*.log' '--exclude=diagnostics' '--exclude=docs' '--exclude=tools' VOGL_v0.2.0/wsi.cpp VOGL_v0.2.1/wsi.cpp
+--- VOGL_v0.2.0/wsi.cpp	2026-12-13 02:23:40.000000000 +0000
++++ VOGL_v0.2.1/wsi.cpp	2026-12-12 21:51:36.362853155 +0000
+@@ -18,41 +18,62 @@
+ 
+ namespace {
+ 
+-// Собственная ICD-owned Xlib surface. Handle создаётся VOGL и передаётся
+-// Loader-у как ICD-specific surface handle.
+-constexpr uint64_t VOGL_SURFACE_XLIB_MAGIC = 0x564F474C53555246ull;
+-
++// Поверхность, созданная самим ICD (vkCreateXlibSurfaceKHR экспортируется из ICD).
++// Loader хранит её handle в VkIcdSurface::real_icd_surfaces[] и при вызовах
++// surface-функций передаёт именно его. Подлинность проверяем по реестру
++// инстанса (VoglInstance::surfaces), а НЕ разыменованием произвольного указателя.
+ struct VoglSurfaceXlib {
+-    uint64_t magic = VOGL_SURFACE_XLIB_MAGIC;
+     VoglInstance* owner = nullptr;
+     Display* display = nullptr;  // borrowed: Display принадлежит приложению
+     Window window = 0;
+ };
+ 
+-// Зеркало VkIcdSurfaceXcb для legacy Loader-owned XCB surfaces.
++// Зеркало VkIcdSurfaceXcb (xcb-заголовки не подключаем; ABI идентичен).
+ struct VoglIcdSurfaceXcb {
+     VkIcdSurfaceBase base;
+     void* connection;
+     uint32_t window;
+ };
+ 
+-bool surface_window(VoglInstance* inst, VkSurfaceKHR surface, Window* win) {
++// Определяет окно по handle поверхности. Три варианта владельца:
++//   1. поверхность создал наш ICD (реестр инстанса);
++//   2. поверхность создал loader: VkIcdSurfaceXlib (platform == XLIB);
++//   3. поверхность создал loader: VkIcdSurfaceXcb  (platform == XCB).
++// kind (необязательный) получает человекочитаемое описание для логов.
++bool surface_window(VoglInstance* inst, VkSurfaceKHR surface, Window* win, const char** kind = nullptr) {
+     if (!inst || !surface || !win) return false;
++    const void* p = reinterpret_cast<const void*>(surface);
+ 
+-    auto* own = reinterpret_cast<VoglSurfaceXlib*>(surface);
+-    if (own->magic == VOGL_SURFACE_XLIB_MAGIC) {
+-        if (own->owner != inst || !own->window) return false;
+-        *win = own->window;
+-        return true;
++    {
++        std::lock_guard<std::mutex> lk(inst->surf_mutex);
++        if (inst->surfaces.count(p)) {
++            const auto* own = static_cast<const VoglSurfaceXlib*>(p);
++            if (own->owner != inst || !own->window) return false;
++            *win = own->window;
++            if (kind) *kind = "ICD-owned xlib";
++            return true;
++        }
+     }
+ 
+-    auto* base = reinterpret_cast<VkIcdSurfaceBase*>(surface);
+-    if (base->platform == VK_ICD_WSI_PLATFORM_XCB) {
+-        *win = static_cast<Window>(
+-            reinterpret_cast<VoglIcdSurfaceXcb*>(surface)->window);
++    // Не наш handle: это структура loader-а (VkIcdSurface*), начинающаяся с VkIcdSurfaceBase.
++    if (reinterpret_cast<uintptr_t>(p) % alignof(VkIcdSurfaceBase) != 0) return false;
++    const auto* base = static_cast<const VkIcdSurfaceBase*>(p);
++    switch (base->platform) {
++    case VK_ICD_WSI_PLATFORM_XLIB: {
++        const auto* x = static_cast<const VkIcdSurfaceXlib*>(p);
++        *win = static_cast<Window>(x->window);
++        if (kind) *kind = "loader-owned xlib";
++        return *win != 0;
++    }
++    case VK_ICD_WSI_PLATFORM_XCB: {
++        const auto* x = static_cast<const VoglIcdSurfaceXcb*>(p);
++        *win = static_cast<Window>(x->window);
++        if (kind) *kind = "loader-owned xcb";
+         return *win != 0;
+     }
+-    return false;
++    default:
++        return false;
++    }
+ }
+ 
+ bool window_size(VoglInstance* inst, Window w, uint32_t* ww, uint32_t* wh) {
+@@ -111,10 +132,14 @@
+     surface->owner = inst;
+     surface->display = pInfo->dpy;
+     surface->window = pInfo->window;
++    {
++        std::lock_guard<std::mutex> lk(inst->surf_mutex);
++        inst->surfaces.insert(static_cast<const void*>(surface));
++    }
+ 
+     *pSurface = vogl_to<VkSurfaceKHR>(surface);
+-    vogl_log_info("Xlib surface создана: window=0x%lx, extent=%ux%u",
+-                  static_cast<unsigned long>(surface->window), width, height);
++    vogl_log_info("Xlib surface создана (ICD-owned): handle=%p window=0x%lx extent=%ux%u",
++                  static_cast<void*>(surface), static_cast<unsigned long>(surface->window), width, height);
+     return VK_SUCCESS;
+ }
+ 
+@@ -128,15 +153,14 @@
+ 
+     auto* inst = vogl_from<VoglInstance>(instance);
+     auto* surface = reinterpret_cast<VoglSurfaceXlib*>(surfaceHandle);
+-
+-    if (surface->magic != VOGL_SURFACE_XLIB_MAGIC ||
+-        surface->owner != inst) {
+-        std::fprintf(stderr, "[VOGL WSI] DestroySurfaceKHR: invalid surface handle\\n");
+-        return;
++    {
++        std::lock_guard<std::mutex> lk(inst->surf_mutex);
++        if (inst->surfaces.erase(static_cast<const void*>(surface)) == 0) {
++            vogl_log_warn("DestroySurfaceKHR: handle %p не создавался этим ICD — игнорируется",
++                          reinterpret_cast<void*>(surfaceHandle));
++            return;
++        }
+     }
+-
+-    surface->magic = 0;
+-    surface->owner = nullptr;
+     delete surface;
+ }
+ 
+@@ -154,19 +178,28 @@
+     *pSupported = VK_FALSE;
+     auto* phys = vogl_from<VoglPhysicalDevice>(pd);
+     Window win = 0;
++    const char* kind = "?";
+ 
+-    if (!surface_window(phys->instance, surface, &win))
++    if (!surface_window(phys->instance, surface, &win, &kind)) {
++        vogl_log_warn("SurfaceSupport: handle %p не опознан как поверхность (ни ICD-owned, ни loader-owned xlib/xcb)",
++                      reinterpret_cast<void*>(surface));
+         return VK_ERROR_SURFACE_LOST_KHR;
++    }
+ 
+-    if (queueFamily != 0) return VK_SUCCESS;
++    if (queueFamily != 0) {
++        vogl_log_info("SurfaceSupport: family=%u не существует (есть только 0) -> supported=0", queueFamily);
++        return VK_SUCCESS;
++    }
+ 
+     uint32_t width = 0, height = 0;
+-    if (!window_size(phys->instance, win, &width, &height))
++    if (!window_size(phys->instance, win, &width, &height)) {
++        vogl_log_warn("SurfaceSupport: окно 0x%lx недоступно (XGetGeometry)", static_cast<unsigned long>(win));
+         return VK_ERROR_SURFACE_LOST_KHR;
++    }
+ 
+     *pSupported = VK_TRUE;
+-    vogl_log_info("SurfaceSupport: family=%u window=0x%lx supported=1",
+-                  queueFamily, static_cast<unsigned long>(win));
++    vogl_log_info("SurfaceSupport: family=%u window=0x%lx (%s, %ux%u) supported=1",
++                  queueFamily, static_cast<unsigned long>(win), kind, width, height);
+     return VK_SUCCESS;
+ }
+ 

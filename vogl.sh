@@ -9,8 +9,8 @@ mkdir -p "$REPORT_DIR" "$LOG_DIR"
 
 PKGS=(gcc make cmake ninja pkgconf vulkan-headers vulkan-icd-loader libglvnd libx11 libxext spirv-cross glslang mesa mesa-utils vulkan-tools)
 
-say() { printf '\n\033[1;36m[VOGL]\033[0m %s\n' "$*"; }
-fail() { printf '\n\033[1;31m[VOGL ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+say() { printf '\n\033[1;36m[VulkBridge]\033[0m %s\n' "$*"; }
+fail() { printf '\n\033[1;31m[VulkBridge ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 
 check_arch() {
   [[ -r /etc/arch-release ]] || fail "Этот автоматизатор рассчитан на Arch Linux."
@@ -90,7 +90,7 @@ report() {
   stamp="$(date +%Y%m%d_%H%M%S)"
   out="$REPORT_DIR/vogl_report_${stamp}.txt"
   {
-    echo "VOGL diagnostic report"
+    echo "VulkBridge diagnostic report"
     echo "Generated: $(date --iso-8601=seconds)"
     echo "Project: $ROOT"
     echo
@@ -146,6 +146,24 @@ run_bin() {
     "$BUILD_DIR/$bin" "$@"
 }
 
+# WSI строго через loader, с полной диагностикой (лог: logs/wsi.log).
+run_wsi() {
+  [[ -x "$BUILD_DIR/vogl_wsi_probe" ]] || fail "Не найден vogl_wsi_probe. Сначала ./vogl.sh build."
+  say "WSI через Vulkan Loader; лог: $LOG_DIR/wsi.log"
+  set +e
+  VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" \
+  VK_ICD_FILENAMES="$BUILD_DIR/icd_test/vogl_icd.json" \
+  VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-error,warn,driver}" \
+  VOGL_LOG_LEVEL=3 VOGL_LOG_CALLS=1 \
+    "$BUILD_DIR/vogl_wsi_probe" 2>&1 | tee "$LOG_DIR/wsi.log"
+  local rc=${PIPESTATUS[0]}
+  set -e
+  if ! grep -q "SurfaceSupport:" "$LOG_DIR/wsi.log"; then
+    say "В логе нет строки 'SurfaceSupport:' от ICD → вызов loader-а НЕ дошёл до VulkBridge. Запусти ./vogl.sh bisect."
+  fi
+  return "$rc"
+}
+
 run_probe() {
   [[ -x "$BUILD_DIR/vogl_probe" ]] || fail "Сначала запусти ./vogl.sh build."
   VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" \
@@ -170,6 +188,8 @@ usage() {
   probe      Запустить диагностическую Vulkan-программу вручную
   render     Offscreen-тесты рендера (треугольник, текстура, compute)
   present    Тест окна/swapchain (3 секунды, нужен DISPLAY)
+  wsi        WSI строго через Vulkan Loader + подробный лог (logs/wsi.log)
+  bisect     Эталонный mock-ICD: loader виноват или VulkBridge? (нужен только gcc)
   vulkaninfo vulkaninfo --summary через изолированный ICD
   game       Запустить приложение через ICD: ./vogl.sh game <команда...>
   report     Создать диагностический отчёт для отправки в ChatGPT
@@ -185,6 +205,8 @@ case "${1:-}" in
   probe) run_probe ;;
   render) run_bin vogl_render_test ;;
   present) run_bin vogl_present_test ;;
+  wsi) run_wsi ;;
+  bisect) "$ROOT/tools/loader_bisect/run.sh" ;;
   vulkaninfo)
     VK_DRIVER_FILES="$BUILD_DIR/icd_test/vogl_icd.json" VK_ICD_FILENAMES="$BUILD_DIR/icd_test/vogl_icd.json" \
       vulkaninfo --summary ;;

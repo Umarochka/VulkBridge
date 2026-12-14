@@ -16,6 +16,10 @@ struct VoglTranslateContext {
     const VoglGLCaps* caps = nullptr;
     // Накопленные пары «image + sampler» программы (общие для всех стадий).
     std::vector<VoglTexPair>* pairs = nullptr;
+    // Вершинный шейдер — последняя стадия перед растеризацией: добавить uniform
+    // vogl_flip_y (умножает gl_Position.y) для viewport с отрицательной высотой
+    // (VK_KHR_maintenance1 / Vulkan 1.1).
+    bool inject_flip_y = false;
 };
 
 // Транслирует одну стадию. Возвращает false и заполняет *error при ошибке.

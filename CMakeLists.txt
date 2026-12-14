@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(vogl_icd VERSION 0.2.0 LANGUAGES C CXX)
+project(VulkBridge VERSION 0.2.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -38,6 +38,7 @@ set(VOGL_SOURCES
   gl_context.cpp
   instance.cpp
   physical_device.cpp
+  vulkan11.cpp
   device.cpp
   memory_buffer.cpp
   image.cpp
@@ -107,6 +108,17 @@ include(CTest)
 if(BUILD_TESTING)
   add_test(NAME vogl_loader_probe COMMAND ${CMAKE_COMMAND} -E env ${VOGL_ENV} "$<TARGET_FILE:vogl_probe>")
   set_tests_properties(vogl_loader_probe PROPERTIES ENVIRONMENT "VOGL_LOG_LEVEL=3")
+endif()
+
+# WSI через Vulkan Loader (без glslang): проверка surface/caps/formats/present modes.
+add_executable(vogl_wsi_probe tests/vogl_wsi_probe.cpp)
+target_include_directories(vogl_wsi_probe PRIVATE ${VULKAN_HEADERS_DIR})
+target_link_libraries(vogl_wsi_probe PRIVATE ${VULKAN_LOADER_LIBRARY} X11::X11)
+if(BUILD_TESTING)
+  add_test(NAME vogl_wsi COMMAND ${CMAKE_COMMAND} -E env ${VOGL_ENV} "VK_LOADER_DEBUG=error,warn"
+           "$<TARGET_FILE:vogl_wsi_probe>")
+  # Код 77 (нет DISPLAY) — пропуск, а не провал.
+  set_tests_properties(vogl_wsi PROPERTIES ENVIRONMENT "VOGL_LOG_LEVEL=2" SKIP_RETURN_CODE 77)
 endif()
 
 if(GLSLANG_VALIDATOR)

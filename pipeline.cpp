@@ -458,6 +458,16 @@ VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
         auto* layout = vogl_from<VoglPipelineLayout>(ci.layout);
         std::vector<VoglTexPair> pairs;
         VoglTranslateContext tctx{layout, &dev->physical->caps, &pairs};
+        {
+            bool has_vs = false, has_tess_geom = false;
+            for (uint32_t s = 0; s < ci.stageCount; ++s) {
+                const VkShaderStageFlagBits st = ci.pStages[s].stage;
+                if (st == VK_SHADER_STAGE_VERTEX_BIT) has_vs = true;
+                if (st == VK_SHADER_STAGE_GEOMETRY_BIT || st == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT ||
+                    st == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) has_tess_geom = true;
+            }
+            tctx.inject_flip_y = has_vs && !has_tess_geom;
+        }
         std::vector<VoglStageSource> sources;
         std::string err;
         bool ok = true;
@@ -492,6 +502,7 @@ VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
         fill_fixed_state(pl, ci);
         pl->vao = build_vao(pl, ci.pVertexInputState);
         pl->base_instance_loc = glGetUniformLocation(program, "SPIRV_Cross_BaseInstance");
+        pl->flip_y_loc = glGetUniformLocation(program, "vogl_flip_y");
         vogl_gl_check("CreateGraphicsPipelines");
         pPipelines[n] = vogl_to<VkPipeline>(pl);
     }

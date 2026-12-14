@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "gl_context.hpp"
+#include "vulkan11.hpp"
 
 VkResult VKAPI_CALL vogl_CreateInstance(
     const VkInstanceCreateInfo* pCreateInfo,
@@ -30,6 +31,7 @@ VkResult VKAPI_CALL vogl_CreateInstance(
         else if (!std::strcmp(name, VK_KHR_XLIB_SURFACE_EXTENSION_NAME)) inst->ext_xlib = true;
         else if (!std::strcmp(name, "VK_KHR_xcb_surface")) inst->ext_xcb = true;
         else if (!std::strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) inst->ext_props2 = true;
+        else if (vogl_instance_extension_supported(name)) { /* get_surface_capabilities2, device_group_creation: без состояния */ }
         else {
             vogl_log_warn("Instance extension не поддерживается: %s", name);
             delete inst;

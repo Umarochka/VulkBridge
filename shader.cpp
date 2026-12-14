@@ -289,6 +289,18 @@ bool vogl_translate_stage(const VkPipelineShaderStageCreateInfo& stage,
     out->glsl = source;
     spvc_context_destroy(sctx);
 
+    if (ctx.inject_flip_y && vk_stage == VK_SHADER_STAGE_VERTEX_BIT) {
+        // Переименовываем исходный main() и оборачиваем: после него y клип-координаты
+        // умножается на vogl_flip_y (+1 / -1, выставляется при применении viewport).
+        const std::string needle = "void main()";
+        const size_t pos = out->glsl.find(needle);
+        if (pos != std::string::npos) {
+            out->glsl.replace(pos, needle.size(), "void vogl_entry()");
+            out->glsl += "\nuniform float vogl_flip_y = 1.0;\n"
+                         "void main()\n{\n    vogl_entry();\n    gl_Position.y *= vogl_flip_y;\n}\n";
+        }
+    }
+
     uint32_t h = 2166136261u;
     for (char ch : out->glsl) { h ^= static_cast<uint8_t>(ch); h *= 16777619u; }
     dump_glsl(stage_name(vk_stage), out->glsl, h);

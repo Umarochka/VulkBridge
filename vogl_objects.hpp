@@ -104,6 +104,8 @@ struct VoglInstance {
     bool owns_dpy = false;
     Display* qdpy = nullptr;            // отдельное соединение для запросов к окнам
     std::mutex q_mutex;                 // сериализует вызовы Xlib на qdpy
+    std::mutex surf_mutex;              // защищает surfaces
+    std::unordered_set<const void*> surfaces;   // VkSurfaceKHR, созданные ICD (vkCreateXlibSurfaceKHR)
     std::vector<VoglPhysicalDevice*> physical_devices;
     bool ext_surface = false;
     bool ext_xlib = false;
@@ -418,6 +420,7 @@ struct VoglPipeline {
     std::vector<VkVertexInputBindingDescription> vertex_bindings;
     bool uses_push_constants = false;
     GLint base_instance_loc = -1;     // uniform SPIRV_Cross_BaseInstance (если есть)
+    GLint flip_y_loc = -1;            // uniform vogl_flip_y (есть, если VS — последняя стадия)
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

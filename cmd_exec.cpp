@@ -910,13 +910,24 @@ private:
 
         std::vector<GLfloat> vp(nv * 4);
         std::vector<GLdouble> dr(nv * 2);
+        // Отрицательная высота (VK_KHR_maintenance1): область — [y+height, y], а
+        // инверсию по Y делает вершинный шейдер (vogl_flip_y), т.к. GL не принимает
+        // отрицательный viewport. Знак берётся по viewport 0.
+        bool flip_y = false;
         for (size_t i = 0; i < nv; ++i) {
-            vp[i * 4 + 0] = vps[i].x; vp[i * 4 + 1] = vps[i].y;
-            vp[i * 4 + 2] = vps[i].width; vp[i * 4 + 3] = vps[i].height;
+            float y = vps[i].y, h = vps[i].height;
+            if (h < 0.0f) { y += h; h = -h; if (i == 0) flip_y = true; }
+            vp[i * 4 + 0] = vps[i].x; vp[i * 4 + 1] = y;
+            vp[i * 4 + 2] = vps[i].width; vp[i * 4 + 3] = h;
             dr[i * 2 + 0] = vps[i].minDepth; dr[i * 2 + 1] = vps[i].maxDepth;
         }
         glViewportArrayv(0, static_cast<GLsizei>(nv), vp.data());
         glDepthRangeArrayv(0, static_cast<GLsizei>(nv), dr.data());
+        if (p->flip_y_loc >= 0) {
+            glProgramUniform1f(p->program, p->flip_y_loc, flip_y ? -1.0f : 1.0f);
+        } else if (flip_y) {
+            vogl_log_warn("Viewport с отрицательной высотой при tessellation/geometry шейдерах не поддерживается — Y не инвертирован");
+        }
 
         std::vector<GLint> sc(ns * 4);
         for (size_t i = 0; i < ns; ++i) {
