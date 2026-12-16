@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
-project(VulkBridge VERSION 0.2.2 LANGUAGES C CXX)
+project(VulkBridge VERSION 0.2.8 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Vulkan-код повсеместно читает sType/pNext через VkBaseInStructure*; как в Mesa,
+# отключаем strict aliasing, чтобы -O2 не ломал разбор pNext-цепочек.
+add_compile_options(-fno-strict-aliasing)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -111,6 +114,12 @@ if(BUILD_TESTING)
 endif()
 
 # WSI через Vulkan Loader (без glslang): проверка surface/caps/formats/present modes.
+# Переписчик SPIR-V UBO→SSBO: только std, без GL/Vulkan/SPIRV-Cross.
+add_executable(vogl_spirv_rewrite_test tests/spirv_rewrite_test.cpp)
+if(BUILD_TESTING)
+  add_test(NAME vogl_spirv_rewrite COMMAND vogl_spirv_rewrite_test)
+endif()
+
 add_executable(vogl_wsi_probe tests/vogl_wsi_probe.cpp)
 target_include_directories(vogl_wsi_probe PRIVATE ${VULKAN_HEADERS_DIR})
 target_link_libraries(vogl_wsi_probe PRIVATE ${VULKAN_LOADER_LIBRARY} X11::X11)
@@ -161,3 +170,17 @@ endif()
 add_custom_target(show_icd_path
   COMMAND ${CMAKE_COMMAND} -E echo "VK_DRIVER_FILES=${ICD_TEST_DIR}/vogl_icd.json"
 )
+
+# ── pNext-регрессии и chain guard (VulkBridge 0.2.3) ─────────────────────────
+add_library(vb_chain_guard SHARED tools/vb_chain_guard.cpp)
+target_include_directories(vb_chain_guard PRIVATE ${VULKAN_HEADERS_DIR})
+target_link_libraries(vb_chain_guard PRIVATE ${CMAKE_DL_LIBS})
+
+add_executable(vb_pnext_test tests/vb_pnext_test.cpp)
+target_include_directories(vb_pnext_test PRIVATE ${VULKAN_HEADERS_DIR})
+target_link_libraries(vb_pnext_test PRIVATE ${CMAKE_DL_LIBS})
+if(BUILD_TESTING)
+  add_test(NAME vb_pnext_chain COMMAND vb_pnext_test)
+  add_test(NAME vb_pnext_create_device COMMAND vb_pnext_test "$<TARGET_FILE:VkICD_opengl>")
+  set_tests_properties(vb_pnext_chain vb_pnext_create_device PROPERTIES TIMEOUT 30)
+endif()

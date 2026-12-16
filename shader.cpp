@@ -13,6 +13,7 @@
 
 #include "gl_context.hpp"
 #include "shader.hpp"
+#include "spirv_ubo_to_ssbo.hpp"
 #include <spirv_cross/spirv_cross_c.h>
 #include <sys/stat.h>
 
@@ -97,6 +98,48 @@ const VoglBindingInfo* find_binding(const VoglPipelineLayout* layout, uint32_t s
     return &layout->sets[set]->bindings[static_cast<size_t>(idx)];
 }
 
+// SSBO-двойник UBO-дескриптора (см. VoglPipelineLayout::gl_ubo_alias); -1, если его нет.
+int32_t ubo_alias_base(const VoglPipelineLayout* layout, uint32_t set, uint32_t binding) {
+    if (!layout || set >= layout->sets.size() || !layout->sets[set] || set >= layout->gl_ubo_alias.size()) return -1;
+    const int idx = layout->sets[set]->index_of(binding);
+    if (idx < 0) return -1;
+    return layout->gl_ubo_alias[set][static_cast<size_t>(idx)];
+}
+
+GLint stage_ssbo_limit(const VoglGLCaps& c, VkShaderStageFlagBits s) {
+    switch (s) {
+    case VK_SHADER_STAGE_VERTEX_BIT:                  return c.max_vertex_ssbos;
+    case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:    return c.max_tess_ctrl_ssbos;
+    case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: return c.max_tess_eval_ssbos;
+    case VK_SHADER_STAGE_GEOMETRY_BIT:                return c.max_geometry_ssbos;
+    case VK_SHADER_STAGE_FRAGMENT_BIT:                return c.max_fragment_ssbos;
+    default:                                          return c.max_compute_ssbos;
+    }
+}
+
+void dump_spirv(const char* kind, const std::vector<uint32_t>& code, uint32_t hash) {
+    const char* dir = std::getenv("VOGL_DUMP_SHADERS");
+    if (!dir || !dir[0] || code.empty()) return;
+    mkdir(dir, 0755);
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/%08x.%s.spv", dir, hash, kind);
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(code.data(), sizeof(uint32_t), code.size(), f);
+        std::fclose(f);
+    }
+}
+
+uint32_t hash_spirv(const std::vector<uint32_t>& code) {
+    uint32_t h = 2166136261u;
+    for (uint32_t word : code) {
+        for (unsigned i = 0; i < 4; ++i) {
+            h ^= static_cast<uint8_t>(word >> (i * 8));
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
 void dump_glsl(const char* kind, const std::string& glsl, uint32_t hash) {
     const char* dir = std::getenv("VOGL_DUMP_SHADERS");
     if (!dir || !dir[0]) return;
@@ -125,14 +168,41 @@ bool vogl_translate_stage(const VkPipelineShaderStageCreateInfo& stage,
     if (spvc_context_create(&sctx) != SPVC_SUCCESS) { *error = "spvc_context_create"; return false; }
     spvc_context_set_error_callback(sctx, spvc_error_cb, &err);
 
+    // UBO → SSBO: блок, не выражаемый в std140, отдаём драйверу как storage-блок.
+    std::vector<uint32_t> rewritten;
+    const std::vector<uint32_t>* spirv = &module->code;
+
     auto fail = [&](const char* what) {
-        *error = std::string(what) + (err.text.empty() ? "" : ": " + err.text);
+        const uint32_t original_hash = hash_spirv(module->code);
+        dump_spirv("failed_original", module->code, original_hash);
+
+        if (spirv != &module->code) {
+            const uint32_t rewritten_hash = hash_spirv(*spirv);
+            dump_spirv("failed_rewritten", *spirv, rewritten_hash);
+        }
+
+        *error = std::string(what) +
+            " [stage=" + stage_name(vk_stage) +
+            ", words=" + std::to_string(module->code.size()) +
+            ", hash=" + std::to_string(original_hash) +
+            ", ubo_as_ssbo=" + (ctx.ubo_as_ssbo ? "yes" : "no") + "]" +
+            (err.text.empty() ? "" : ": " + err.text);
+
         spvc_context_destroy(sctx);
         return false;
     };
 
+    if (ctx.ubo_as_ssbo) {
+        uint32_t converted = 0;
+        std::string rerr;
+        if (!vogl_spv::rewrite_ubo_to_ssbo(module->code, &rewritten, &converted, &rerr))
+            return fail(("переписывание UBO→SSBO: " + rerr).c_str());
+        spirv = &rewritten;
+        vogl_log_debug("UBO→SSBO: стадия %s, переписано переменных: %u", stage_name(vk_stage), converted);
+    }
+
     spvc_parsed_ir ir = nullptr;
-    if (spvc_context_parse_spirv(sctx, module->code.data(), module->code.size(), &ir) != SPVC_SUCCESS)
+    if (spvc_context_parse_spirv(sctx, spirv->data(), spirv->size(), &ir) != SPVC_SUCCESS)
         return fail("разбор SPIR-V");
 
     spvc_compiler comp = nullptr;
@@ -181,29 +251,65 @@ bool vogl_translate_stage(const VkPipelineShaderStageCreateInfo& stage,
     const spvc_reflected_resource* list = nullptr;
     size_t count = 0;
 
-    auto remap = [&](spvc_resource_type type, VoglDescClass expect, const char* what) -> bool {
+    auto remap = [&](spvc_resource_type type, VoglDescClass expect, const char* what,
+                     bool allow_ubo_alias = false) -> bool {
         spvc_resources_get_resource_list_for_type(res, type, &list, &count);
         for (size_t i = 0; i < count; ++i) {
             const uint32_t set = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationDescriptorSet);
             const uint32_t bnd = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationBinding);
             int32_t base = -1;
             const VoglBindingInfo* b = find_binding(ctx.layout, set, bnd, &base);
-            if (!b || base < 0 || vogl_desc_class(b->type) != expect) {
+            VoglDescClass cls = b ? vogl_desc_class(b->type) : VoglDescClass::None;
+            if (b && allow_ubo_alias && expect == VoglDescClass::Ssbo && cls == VoglDescClass::Ubo) {
+                // Бывший UBO: слот берём из пространства SSBO (двойник), одинаковый во всех стадиях.
+                base = ubo_alias_base(ctx.layout, set, bnd);
+                cls = VoglDescClass::Ssbo;
+            }
+            if (!b || base < 0 || cls != expect) {
                 *error = std::string("ресурс (") + what + ") set=" + std::to_string(set) +
                          " binding=" + std::to_string(bnd) + " не найден в pipeline layout или имеет другой тип";
                 return false;
             }
             spvc_compiler_set_decoration(comp, list[i].id, SpvDecorationBinding,
                                          static_cast<unsigned>(base));
+
+            if (type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER ||
+                type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER) {
+                const char* kind = type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER
+                    ? "ubo" : "ssbo";
+                const std::string block_name =
+                    std::string("vogl_") + kind + "_" +
+                    stage_name(vk_stage) + "_t" +
+                    std::to_string(list[i].base_type_id);
+                spvc_compiler_set_name(comp, list[i].base_type_id,
+                                       block_name.c_str());
+            }
         }
         return true;
     };
 
     bool ok = remap(SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, VoglDescClass::Ubo, "uniform buffer") &&
-              remap(SPVC_RESOURCE_TYPE_STORAGE_BUFFER, VoglDescClass::Ssbo, "storage buffer") &&
+              remap(SPVC_RESOURCE_TYPE_STORAGE_BUFFER, VoglDescClass::Ssbo, "storage buffer", ctx.ubo_as_ssbo) &&
               remap(SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, VoglDescClass::Texture, "combined image sampler") &&
               remap(SPVC_RESOURCE_TYPE_STORAGE_IMAGE, VoglDescClass::Image, "storage image");
     if (!ok) { spvc_context_destroy(sctx); return false; }
+
+    {   // Сколько storage-блоков использует стадия (массив блоков занимает по слоту на элемент).
+        spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count);
+        uint32_t blocks = 0;
+        for (size_t i = 0; i < count; ++i) {
+            spvc_type t = spvc_compiler_get_type_handle(comp, list[i].type_id);
+            blocks += spvc_type_get_num_array_dimensions(t) > 0 ? std::max(1u, spvc_type_get_array_dimension(t, 0)) : 1u;
+        }
+        out->storage_blocks = blocks;
+        const GLint limit = stage_ssbo_limit(*ctx.caps, vk_stage);
+        if (ctx.ubo_as_ssbo && static_cast<GLint>(blocks) > limit) {
+            *error = std::string("UBO→SSBO невозможно: стадия ") + stage_name(vk_stage) + " использует " +
+                     std::to_string(blocks) + " storage-блоков, лимит драйвера " + std::to_string(limit);
+            spvc_context_destroy(sctx);
+            return false;
+        }
+    }
 
     // Subpass inputs не поддерживаются.
     spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_SUBPASS_INPUT, &list, &count);
@@ -235,6 +341,9 @@ bool vogl_translate_stage(const VkPipelineShaderStageCreateInfo& stage,
     }
 
     if (has_separate_images) {
+        // texelFetch по отдельной текстуре без сэмплера: нужен «пустой» сэмплер.
+        spvc_variable_id dummy_smp = 0;
+        spvc_compiler_build_dummy_sampler_for_combined_images(comp, &dummy_smp);
         spvc_compiler_build_combined_image_samplers(comp);
         const spvc_combined_image_sampler* combos = nullptr;
         size_t n_combos = 0;
@@ -242,10 +351,12 @@ bool vogl_translate_stage(const VkPipelineShaderStageCreateInfo& stage,
         for (size_t i = 0; i < n_combos; ++i) {
             const uint32_t is = spvc_compiler_get_decoration(comp, combos[i].image_id, SpvDecorationDescriptorSet);
             const uint32_t ib = spvc_compiler_get_decoration(comp, combos[i].image_id, SpvDecorationBinding);
-            const uint32_t ss = spvc_compiler_get_decoration(comp, combos[i].sampler_id, SpvDecorationDescriptorSet);
-            const uint32_t sb = spvc_compiler_get_decoration(comp, combos[i].sampler_id, SpvDecorationBinding);
+            uint32_t ss = spvc_compiler_get_decoration(comp, combos[i].sampler_id, SpvDecorationDescriptorSet);
+            uint32_t sb = spvc_compiler_get_decoration(comp, combos[i].sampler_id, SpvDecorationBinding);
             const VoglBindingInfo* bi = find_binding(ctx.layout, is, ib);
-            const VoglBindingInfo* bs = find_binding(ctx.layout, ss, sb);
+            const bool is_dummy = dummy_smp != 0 && combos[i].sampler_id == dummy_smp;
+            const VoglBindingInfo* bs = is_dummy ? bi : find_binding(ctx.layout, ss, sb);
+            if (is_dummy) { ss = UINT32_MAX; sb = 0; }
             if (!bi || !bs) {
                 *error = "пара image/sampler: binding отсутствует в pipeline layout";
                 spvc_context_destroy(sctx);

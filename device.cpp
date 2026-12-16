@@ -4,6 +4,7 @@
 
 #include "gl_context.hpp"
 #include "vulkan11.hpp"
+#include "vb_pnext.hpp"
 #include <vulkan/vk_layer.h>
 
 VkResult VKAPI_CALL vogl_CreateDevice(
@@ -37,8 +38,7 @@ VkResult VKAPI_CALL vogl_CreateDevice(
 
     // Фичи: из pEnabledFeatures или из VkPhysicalDeviceFeatures2KHR в pNext.
     const VkPhysicalDeviceFeatures* requested = pCreateInfo->pEnabledFeatures;
-    for (const auto* node = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
-         node; node = node->pNext)
+    for (auto [node, node_guard] = vb_pnext_begin<const VkBaseInStructure>(pCreateInfo->pNext); node_guard.admit(node, __func__); node = node->pNext)
     {
         if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR) {
             requested = &reinterpret_cast<const VkPhysicalDeviceFeatures2KHR*>(node)->features;

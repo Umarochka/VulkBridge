@@ -9,6 +9,7 @@ struct VoglStageSource {
     std::string glsl;
     GLenum gl_stage = 0;
     bool uses_push_constants = false;
+    uint32_t storage_blocks = 0;      // число storage-блоков стадии (после возможного UBO→SSBO)
 };
 
 struct VoglTranslateContext {
@@ -20,6 +21,9 @@ struct VoglTranslateContext {
     // vogl_flip_y (умножает gl_Position.y) для viewport с отрицательной высотой
     // (VK_KHR_maintenance1 / Vulkan 1.1).
     bool inject_flip_y = false;
+    // Все Uniform-блоки переписываются в storage-блоки (spirv_ubo_to_ssbo.hpp); привязки берутся
+    // из layout->gl_ubo_alias. Включается pipeline.cpp при ошибке «Buffer block cannot be expressed».
+    bool ubo_as_ssbo = false;
 };
 
 // Транслирует одну стадию. Возвращает false и заполняет *error при ошибке.

@@ -12,7 +12,11 @@
 #include "gl_context.hpp"
 #include "formats.hpp"
 #include "vulkan11.hpp"
+#include "vb_pnext.hpp"
+#include <type_traits>
 #include <algorithm>
+#include <cstddef>
+#include <cstdio>
 
 // Функции, реализованные в других файлах.
 VOGL_DECL(BindBufferMemory);
@@ -81,6 +85,51 @@ bool vogl_instance_extension_supported(const char* name) { return name && contai
 bool vogl_device_extension_supported(const char* name) { return name && contains(vogl_device_extension_list(), name); }
 
 // ── Фичи ядра 1.1 в цепочке CreateDevice ────────────────────────────────
+
+// ── Агрегатные структуры фич ядра 1.1/1.2/1.3 ───────────────────────────────
+// Все поля после sType/pNext — VkBool32. VulkBridge честно сообщает только то,
+// что реально реализовано (samplerMirrorClampToEdge через расширение).
+namespace {
+template <class S> size_t bool_count() { return (sizeof(S) - offsetof(S, pNext) - sizeof(void*)) / sizeof(VkBool32); }
+template <class S> VkBool32* bools(S* s) { return reinterpret_cast<VkBool32*>(reinterpret_cast<char*>(s) + offsetof(S, pNext) + sizeof(void*)); }
+template <class S> const VkBool32* bools(const S* s) { return reinterpret_cast<const VkBool32*>(reinterpret_cast<const char*>(s) + offsetof(S, pNext) + sizeof(void*)); }
+// Типизированное заполнение: без чтения sType через VkBaseOutStructure*
+// (иначе strict aliasing при -O2 даёт неверный sType, см. CHANGELOG 0.2.5).
+template <class S> void fill_supported(S* f) {
+    std::fill_n(bools(f), bool_count<S>(), VK_FALSE);
+    if constexpr (std::is_same_v<S, VkPhysicalDeviceVulkan12Features>)
+        f->samplerMirrorClampToEdge = VK_TRUE;
+}
+void fill_supported_aggregate(VkBaseOutStructure* n) {
+    VkStructureType t;
+    std::memcpy(&t, n, sizeof t);
+    switch (t) {
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+        fill_supported(reinterpret_cast<VkPhysicalDeviceVulkan11Features*>(n)); break;
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+        fill_supported(reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(n)); break;
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+        fill_supported(reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(n)); break;
+    default: break;
+    }
+}
+template <class S>
+bool aggregate_ok(const VkBaseInStructure* node, const char** what, const char* name) {
+    S sup{};
+    fill_supported(&sup);
+    const VkBool32* req = bools(reinterpret_cast<const S*>(node));
+    const VkBool32* have = bools(&sup);
+    for (size_t i = 0; i < bool_count<S>(); ++i)
+        if (req[i] && !have[i]) {
+            static thread_local char buf[96];
+            std::snprintf(buf, sizeof buf, "%s field #%zu", name, i);
+            if (what) *what = buf;
+            return false;
+        }
+    return true;
+}
+} // namespace
+
 bool vogl_is_core11_feature_struct(VkStructureType t) {
     switch (t) {
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES:
@@ -89,6 +138,9 @@ bool vogl_is_core11_feature_struct(VkStructureType t) {
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES:
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES:
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
         return true;
     default:
         return false;
@@ -98,6 +150,12 @@ bool vogl_is_core11_feature_struct(VkStructureType t) {
 bool vogl_core11_features_supported(const VkBaseInStructure* node, const char** what) {
     auto bad = [&](const char* n) { if (what) *what = n; return false; };
     switch (node->sType) {
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+        return aggregate_ok<VkPhysicalDeviceVulkan11Features>(node, what, "VkPhysicalDeviceVulkan11Features");
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+        return aggregate_ok<VkPhysicalDeviceVulkan12Features>(node, what, "VkPhysicalDeviceVulkan12Features");
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+        return aggregate_ok<VkPhysicalDeviceVulkan13Features>(node, what, "VkPhysicalDeviceVulkan13Features");
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
         const auto* f = reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(node);
         if (f->multiview) return bad("multiview");
@@ -140,7 +198,7 @@ void VKAPI_CALL vogl_GetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysical
     const VoglPhysicalDevice* phys = phys_of(d);
     p->properties = phys->properties;
 
-    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
+    for (auto [n, n_guard] = vb_pnext_begin<VkBaseOutStructure>(p->pNext); n_guard.admit(n, __func__); n = n->pNext) {
         switch (n->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
             // Subgroup-операции не поддерживаются: честно сообщаем «нет».
@@ -184,6 +242,60 @@ void VKAPI_CALL vogl_GetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysical
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES:
             reinterpret_cast<VkPhysicalDeviceProtectedMemoryProperties*>(n)->protectedNoFault = VK_FALSE;
             break;
+        // Агрегатные свойства 1.1/1.2/1.3 и VK_KHR_driver_properties.
+        // Раньше молча пропускались, и в полях оставался мусор из стека приложения.
+        // Значения консервативные: ничего не заявляется сверх реализованного.
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+            auto* s = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(n);
+            void* next = s->pNext;
+            std::memset(s, 0, sizeof *s);
+            s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+            s->pNext = next;
+            const uint32_t ids[2] = {phys->properties.vendorID, phys->properties.deviceID};
+            std::memcpy(s->deviceUUID, ids, sizeof ids);
+            std::memcpy(s->deviceUUID + 8, phys->properties.pipelineCacheUUID, 8);
+            std::memcpy(s->driverUUID, "VulkBridge", 10);
+            s->subgroupSize = 1;
+            s->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+            s->maxPerSetDescriptors = 1u << 20;
+            s->maxMemoryAllocationSize = std::max<VkDeviceSize>(phys->memory.memoryHeaps[0].size, 1u << 20);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+            auto* s = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(n);
+            void* next = s->pNext;
+            std::memset(s, 0, sizeof *s);
+            s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+            s->pNext = next;
+            std::snprintf(s->driverName, VK_MAX_DRIVER_NAME_SIZE, "VulkBridge");
+            std::snprintf(s->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Vulkan over OpenGL (non-conformant)");
+            // driverID = 0, conformanceVersion = 0.0.0.0: драйвер не конформный.
+            s->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+            s->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+            s->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
+            auto* s = reinterpret_cast<VkPhysicalDeviceVulkan13Properties*>(n);
+            void* next = s->pNext;
+            std::memset(s, 0, sizeof *s);
+            s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+            s->pNext = next;
+            s->minSubgroupSize = 1;
+            s->maxSubgroupSize = 1;
+            s->maxBufferSize = std::max<VkDeviceSize>(phys->memory.memoryHeaps[0].size, 1u << 20);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+            auto* s = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(n);
+            s->driverID = static_cast<VkDriverId>(0);
+            std::memset(s->driverName, 0, VK_MAX_DRIVER_NAME_SIZE);
+            std::memset(s->driverInfo, 0, VK_MAX_DRIVER_INFO_SIZE);
+            std::snprintf(s->driverName, VK_MAX_DRIVER_NAME_SIZE, "VulkBridge");
+            std::snprintf(s->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Vulkan over OpenGL (non-conformant)");
+            s->conformanceVersion = {0, 0, 0, 0};
+            break;
+        }
         default:
             break;   // неизвестная структура — по спецификации пропускаем
         }
@@ -195,7 +307,7 @@ void VKAPI_CALL vogl_GetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDe
     if (!d || !p) return;
     p->features = phys_of(d)->features;
 
-    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
+    for (auto [n, n_guard] = vb_pnext_begin<VkBaseOutStructure>(p->pNext); n_guard.admit(n, __func__); n = n->pNext) {
         switch (n->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
             auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(n);
@@ -222,6 +334,11 @@ void VKAPI_CALL vogl_GetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDe
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
             reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(n)->shaderDrawParameters = VK_FALSE;
             break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+            fill_supported_aggregate(n);
+            break;
         default:
             break;
         }
@@ -240,14 +357,14 @@ VkResult VKAPI_CALL vogl_GetPhysicalDeviceImageFormatProperties2(
     if (!d || !info || !p) return VK_ERROR_INITIALIZATION_FAILED;
 
     // Внешняя память (dma-buf, opaque fd) не поддерживается.
-    for (auto* n = static_cast<const VkBaseInStructure*>(info->pNext); n; n = n->pNext) {
+    for (auto [n, n_guard] = vb_pnext_begin<const VkBaseInStructure>(info->pNext); n_guard.admit(n, __func__); n = n->pNext) {
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
             reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo*>(n)->handleType != 0)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const VkResult r = vogl_GetPhysicalDeviceImageFormatProperties(
         d, info->format, info->type, info->tiling, info->usage, info->flags, &p->imageFormatProperties);
-    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
+    for (auto [n, n_guard] = vb_pnext_begin<VkBaseOutStructure>(p->pNext); n_guard.admit(n, __func__); n = n->pNext) {
         if (n->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES)
             reinterpret_cast<VkExternalImageFormatProperties*>(n)->externalMemoryProperties = {};
     }
@@ -366,7 +483,7 @@ VkResult VKAPI_CALL vogl_AcquireNextImage2KHR(
 
 namespace {
 void fill_dedicated(VkMemoryRequirements2* p) {
-    for (auto* n = static_cast<VkBaseOutStructure*>(p->pNext); n; n = n->pNext) {
+    for (auto [n, n_guard] = vb_pnext_begin<VkBaseOutStructure>(p->pNext); n_guard.admit(n, __func__); n = n->pNext) {
         if (n->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
             auto* d = reinterpret_cast<VkMemoryDedicatedRequirements*>(n);
             d->prefersDedicatedAllocation = VK_FALSE;   // GL не выигрывает от dedicated-аллокаций
@@ -417,7 +534,7 @@ VkResult VKAPI_CALL vogl_BindImageMemory2(VkDevice device, uint32_t count, const
     for (uint32_t i = 0; i < count; ++i) {
         // Привязка к swapchain-изображению (VkBindImageMemorySwapchainInfoKHR) и
         // multi-planar изображения не поддерживаются.
-        for (auto* n = static_cast<const VkBaseInStructure*>(infos[i].pNext); n; n = n->pNext) {
+        for (auto [n, n_guard] = vb_pnext_begin<const VkBaseInStructure>(infos[i].pNext); n_guard.admit(n, __func__); n = n->pNext) {
             if (n->sType == VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR ||
                 n->sType == VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO) {
                 vogl_log_warn("vkBindImageMemory2: pNext sType=%d не поддерживается", static_cast<int>(n->sType));

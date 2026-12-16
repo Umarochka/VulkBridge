@@ -1,0 +1,755 @@
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/CHANGELOG_RU.md v27/CHANGELOG_RU.md
+--- v27orig/CHANGELOG_RU.md	2026-12-14 15:17:37.000000000 +0000
++++ v27/CHANGELOG_RU.md	2026-12-16 19:38:18.518980695 +0000
+@@ -1,5 +1,21 @@
+ # Changelog
+ 
++## 0.2.8 — UBO → SSBO для блоков, не выражаемых в std140
++Ошибка SPIRV-Cross «Buffer block cannot be expressed as any of std430, std140, scalar…» больше не фатальна.
++- `spirv_ubo_to_ssbo.hpp` (новый, только std): для переменных класса Uniform меняет декорацию их struct
++  `Block` → `BufferBlock` (так SSBO кодируется в SPIR-V ≤ 1.3 и принимается SPIRV-Cross), добавляет переменной
++  `NonWritable`; Offset/ArrayStride/MatrixStride/DescriptorSet/Binding сохраняются; push constants не трогаются;
++  конфликт «один struct и в Uniform, и в PushConstant» — явная ошибка. Тест: `tests/spirv_rewrite_test.cpp`
++  (вручную собранный SPIR-V; CTest `vogl_spirv_rewrite`).
++- `pipeline.cpp`: при такой ошибке pipeline транслируется заново в режиме UBO→SSBO **целиком** (все UBO всех стадий),
++  поэтому привязка одинакова во всех стадиях. Модули, которым это потребовалось, запоминаются.
++  Слоты-«двойники» UBO в пространстве SSBO выделяются в `VoglPipelineLayout::gl_ubo_alias` (после настоящих SSBO).
++- `cmd_exec.cpp`: UBO-дескрипторы такого pipeline привязываются через `GL_SHADER_STORAGE_BUFFER` в слот-двойник.
++- Проверки реализуемости с явным сообщением: слоты SSBO, лимит storage-блоков стадии
++  (`MAX_*_SHADER_STORAGE_BLOCKS`), `MAX_COMBINED_SHADER_STORAGE_BLOCKS`, выравнивание смещений SSBO vs UBO.
++- `physical_device.cpp`: читаются лимиты геометрии/тесселяции/compute/combined и печатаются одной строкой
++  `Лимиты SSBO: …` при старте (уровень INFO).
++
+ ## 0.2.6
+ - shader.cpp: «Cannot find dummy sampler ID» — добавлен dummy-сэмплер для texelFetch по отдельной текстуре (cmd_exec.cpp биндит dummy_sampler).
+ - pipeline.cpp: кэш неудачных трансляций шейдеров (повторно не транслируются), одинаковые предупреждения печатаются один раз.
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/CMakeLists.txt v27/CMakeLists.txt
+--- v27orig/CMakeLists.txt	2026-12-14 15:17:37.000000000 +0000
++++ v27/CMakeLists.txt	2026-12-16 19:38:18.518844908 +0000
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(VulkBridge VERSION 0.2.6 LANGUAGES C CXX)
++project(VulkBridge VERSION 0.2.8 LANGUAGES C CXX)
+ 
+ set(CMAKE_C_STANDARD 17)
+ set(CMAKE_C_STANDARD_REQUIRED ON)
+@@ -114,6 +114,12 @@
+ endif()
+ 
+ # WSI через Vulkan Loader (без glslang): проверка surface/caps/formats/present modes.
++# Переписчик SPIR-V UBO→SSBO: только std, без GL/Vulkan/SPIRV-Cross.
++add_executable(vogl_spirv_rewrite_test tests/spirv_rewrite_test.cpp)
++if(BUILD_TESTING)
++  add_test(NAME vogl_spirv_rewrite COMMAND vogl_spirv_rewrite_test)
++endif()
++
+ add_executable(vogl_wsi_probe tests/vogl_wsi_probe.cpp)
+ target_include_directories(vogl_wsi_probe PRIVATE ${VULKAN_HEADERS_DIR})
+ target_link_libraries(vogl_wsi_probe PRIVATE ${VULKAN_LOADER_LIBRARY} X11::X11)
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/README.md v27/README.md
+--- v27orig/README.md	2026-12-14 12:33:20.000000000 +0000
++++ v27/README.md	2026-12-16 19:38:26.546284831 +0000
+@@ -395,3 +395,10 @@
+ Оригинальный репозиторий: https://github.com/Umarochka/VulkBridge
+ 
+ Полный текст условий находится в файле [LICENSE](LICENSE).
++
++## UBO → SSBO (0.2.8)
++Если SPIRV-Cross не может выразить uniform-блок в std140/std430 («Buffer block cannot be expressed…»),
++pipeline автоматически переводится в режим «все UBO как SSBO» (`spirv_ubo_to_ssbo.hpp`). Ограничения зависят от
++драйвера: нужны `MAX_*_SHADER_STORAGE_BLOCKS` для каждой стадии, `MAX_COMBINED_SHADER_STORAGE_BLOCKS` и
++`MAX_SHADER_STORAGE_BUFFER_BINDINGS` ≥ (настоящие SSBO + все UBO-дескрипторы layout). Лимиты печатаются при старте
++строкой `Лимиты SSBO: …`; при нехватке pipeline не создаётся с понятным сообщением `UBO→SSBO невозможно: …`.
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/cmd_exec.cpp v27/cmd_exec.cpp
+--- v27orig/cmd_exec.cpp	2026-12-14 15:17:09.000000000 +0000
++++ v27/cmd_exec.cpp	2026-12-16 19:37:56.813495049 +0000
+@@ -970,7 +970,17 @@
+                     switch (bi.type) {
+                     case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                     case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+-                        bind_range(GL_UNIFORM_BUFFER, idx, d.buffer, d.offset + dyn_off, d.range, caps_.max_ubo_size);
++                        if (p->ubo_as_ssbo) {
++                            // Шейдеры pipeline-а переведены UBO→SSBO: буфер идёт в слот-двойник
++                            // пространства SSBO (одинаковый для всех стадий).
++                            const int32_t alias = L->gl_ubo_alias[s][b];
++                            if (alias >= 0)
++                                bind_range(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(alias) + e, d.buffer,
++                                           d.offset + dyn_off, d.range,
++                                           static_cast<GLint>(std::min<int64_t>(caps_.max_ssbo_size, 0x7FFFFFFF)));
++                        } else {
++                            bind_range(GL_UNIFORM_BUFFER, idx, d.buffer, d.offset + dyn_off, d.range, caps_.max_ubo_size);
++                        }
+                         break;
+                     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/physical_device.cpp v27/physical_device.cpp
+--- v27orig/physical_device.cpp	2026-12-13 03:06:08.000000000 +0000
++++ v27/physical_device.cpp	2026-12-16 19:37:15.877880095 +0000
+@@ -94,6 +94,19 @@
+     c.max_vertex_attrib_stride = geti(GL_MAX_VERTEX_ATTRIB_STRIDE);
+     c.max_vertex_ssbos = geti(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS);
+     c.max_fragment_ssbos = geti(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS);
++    c.max_geometry_ssbos = geti(GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS);
++    c.max_tess_ctrl_ssbos = geti(GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS);
++    c.max_tess_eval_ssbos = geti(GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS);
++    c.max_compute_ssbos = geti(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS);
++    c.max_combined_ssbos = geti(GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS);
++    vogl_log_info("Лимиты SSBO: MAX_VERTEX_SHADER_STORAGE_BLOCKS=%d MAX_FRAGMENT_SHADER_STORAGE_BLOCKS=%d "
++                  "MAX_GEOMETRY_SHADER_STORAGE_BLOCKS=%d MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS=%d "
++                  "MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS=%d MAX_COMPUTE_SHADER_STORAGE_BLOCKS=%d "
++                  "MAX_COMBINED_SHADER_STORAGE_BLOCKS=%d MAX_SHADER_STORAGE_BUFFER_BINDINGS=%d "
++                  "MAX_SHADER_STORAGE_BLOCK_SIZE=%d SSBO_ALIGN=%d UBO_ALIGN=%d",
++                  c.max_vertex_ssbos, c.max_fragment_ssbos, c.max_geometry_ssbos, c.max_tess_ctrl_ssbos,
++                  c.max_tess_eval_ssbos, c.max_compute_ssbos, c.max_combined_ssbos, c.max_ssbo_bindings,
++                  c.max_ssbo_size, c.ssbo_align, c.ubo_align);
+     c.color_samples_mask = sample_mask_for(GL_RGBA8);
+     c.depth_samples_mask = sample_mask_for(GL_DEPTH24_STENCIL8) & c.color_samples_mask;
+     if (c.depth_samples_mask == 0) c.depth_samples_mask = 1;
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/pipeline.cpp v27/pipeline.cpp
+--- v27orig/pipeline.cpp	2026-12-14 15:17:09.000000000 +0000
++++ v27/pipeline.cpp	2026-12-16 19:37:56.812902559 +0000
+@@ -85,6 +85,24 @@
+         }
+         l->gl_base.push_back(std::move(bases));
+     }
++    {   // Двойники UBO в пространстве SSBO (после всех настоящих SSBO).
++        uint32_t alias_next = ssbo;
++        for (auto* sl : l->sets) {
++            std::vector<int32_t> aliases;
++            if (sl) {
++                for (const auto& b : sl->bindings) {
++                    if (vogl_desc_class(b.type) == VoglDescClass::Ubo) {
++                        aliases.push_back(static_cast<int32_t>(alias_next));
++                        alias_next += b.count;
++                    } else {
++                        aliases.push_back(-1);
++                    }
++                }
++            }
++            l->gl_ubo_alias.push_back(std::move(aliases));
++        }
++        l->ubo_alias_total = alias_next - ssbo;
++    }
+     for (uint32_t i = 0; i < pInfo->pushConstantRangeCount; ++i) {
+         l->push_ranges.push_back(pInfo->pPushConstantRanges[i]);
+         l->push_size = std::max(l->push_size,
+@@ -439,6 +457,105 @@
+     return vao;
+ }
+ 
++
++// ── Трансляция стадий с запасным путём UBO→SSBO ──────────────────────────
++// Блок, который SPIRV-Cross не может выразить в std140/std430/scalar («Buffer block cannot
++// be expressed ...»), переводится в storage-блок (spirv_ubo_to_ssbo.hpp). Решение принимается
++// для pipeline ЦЕЛИКОМ: все UBO всех стадий становятся SSBO со слотами-двойниками
++// (VoglPipelineLayout::gl_ubo_alias), поэтому привязка не расходится между стадиями.
++struct TranslateCache {
++    std::mutex mx;
++    std::set<std::pair<uint64_t, std::string>> failed;      // модуль+точка входа, не транслируемые вовсе
++    std::set<std::pair<uint64_t, std::string>> need_ssbo;   // модули, которым нужен UBO→SSBO
++    std::set<std::string> warned;
++};
++TranslateCache& tcache() { static TranslateCache c; return c; }
++
++using StageKey = std::pair<uint64_t, std::string>;
++StageKey stage_key(const VkPipelineShaderStageCreateInfo& st) {
++    return {reinterpret_cast<uint64_t>(st.module), std::string(st.pName ? st.pName : "main")};
++}
++
++bool is_block_inexpressible(const std::string& e) {
++    return e.find("cannot be expressed") != std::string::npos;
++}
++
++// Транслирует стадии. *retry_as_ssbo = true: нужна повторная попытка в режиме UBO→SSBO.
++bool translate_stages(const VkPipelineShaderStageCreateInfo* st, uint32_t n, VoglTranslateContext& tctx,
++                      std::vector<VoglStageSource>* sources, std::string* err, bool* retry_as_ssbo,
++                      const char* who)
++{
++    TranslateCache& c = tcache();
++    for (uint32_t s = 0; s < n; ++s) {
++        const StageKey key = stage_key(st[s]);
++        bool known_bad;
++        { std::lock_guard<std::mutex> g(c.mx); known_bad = c.failed.count(key) != 0; }
++        VoglStageSource src;
++        if (known_bad) { *err = "трансляция этого модуля уже не удавалась"; return false; }
++        if (!vogl_translate_stage(st[s], tctx, &src, err)) {
++            if (!tctx.ubo_as_ssbo && is_block_inexpressible(*err)) { *retry_as_ssbo = true; return false; }
++            std::lock_guard<std::mutex> g(c.mx);
++            c.failed.insert(key);
++            if (c.warned.insert(*err).second)
++                vogl_log_warn("%s: трансляция шейдера не удалась%s (это сообщение один раз): %s", who,
++                              tctx.ubo_as_ssbo ? " даже после UBO→SSBO" : "", err->c_str());
++            return false;
++        }
++        sources->push_back(std::move(src));
++    }
++    return true;
++}
++
++// Полная трансляция pipeline: сначала обычный режим (или сразу UBO→SSBO для модулей,
++// которым он уже требовался), при «Buffer block cannot be expressed» — повтор в режиме UBO→SSBO.
++bool translate_pipeline(const VkPipelineShaderStageCreateInfo* st, uint32_t n, VoglTranslateContext& tctx,
++                        std::vector<VoglTexPair>* pairs, std::vector<VoglStageSource>* sources,
++                        std::string* err, const char* who)
++{
++    TranslateCache& c = tcache();
++    bool as_ssbo = false;
++    { std::lock_guard<std::mutex> g(c.mx); for (uint32_t s = 0; s < n; ++s) as_ssbo |= c.need_ssbo.count(stage_key(st[s])) != 0; }
++
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        tctx.ubo_as_ssbo = as_ssbo;
++        pairs->clear(); sources->clear(); err->clear();
++        bool retry = false;
++        if (translate_stages(st, n, tctx, sources, err, &retry, who)) break;
++        if (!retry || as_ssbo) return false;
++        as_ssbo = true;
++    }
++    if (!as_ssbo) return true;
++
++    // Режим UBO→SSBO: проверяем, что он реализуем на этом драйвере.
++    const VoglPipelineLayout* L = tctx.layout;
++    const VoglGLCaps& caps = *tctx.caps;
++    uint32_t total_blocks = 0;
++    for (const auto& s : *sources) total_blocks += s.storage_blocks;
++    if (!L || static_cast<GLint>(L->next_ssbo + L->ubo_alias_total) > caps.max_ssbo_bindings) {
++        *err = "UBO→SSBO невозможно: слотов SSBO нужно " + std::to_string(L ? L->next_ssbo + L->ubo_alias_total : 0) +
++               ", лимит драйвера " + std::to_string(caps.max_ssbo_bindings);
++        return false;
++    }
++    if (caps.max_combined_ssbos > 0 && static_cast<GLint>(total_blocks) > caps.max_combined_ssbos) {
++        *err = "UBO→SSBO невозможно: storage-блоков во всех стадиях " + std::to_string(total_blocks) +
++               ", лимит MAX_COMBINED_SHADER_STORAGE_BLOCKS=" + std::to_string(caps.max_combined_ssbos);
++        return false;
++    }
++    if (caps.ssbo_align > caps.ubo_align || caps.ubo_align % caps.ssbo_align != 0) {
++        *err = "UBO→SSBO невозможно: выравнивание смещений SSBO (" + std::to_string(caps.ssbo_align) +
++               ") строже, чем UBO (" + std::to_string(caps.ubo_align) + ")";
++        return false;
++    }
++    {
++        std::lock_guard<std::mutex> g(c.mx);
++        for (uint32_t s = 0; s < n; ++s) c.need_ssbo.insert(stage_key(st[s]));
++        if (c.warned.insert("ubo2ssbo-info").second)
++            vogl_log_info("%s: часть uniform-блоков не выражается в std140 — pipeline использует UBO→SSBO "
++                          "(это сообщение один раз)", who);
++    }
++    return true;
++}
++
+ } // namespace
+ 
+ VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
+@@ -472,29 +589,8 @@
+         }
+         std::vector<VoglStageSource> sources;
+         std::string err;
+-        bool ok = true;
+-        for (uint32_t s = 0; s < ci.stageCount && ok; ++s) {
+-            VoglStageSource src;
+-            // Кэш неудачных трансляций: тот же модуль+точка входа не транслируем повторно.
+-            static std::mutex fail_mx;
+-            static std::set<std::pair<uint64_t, std::string>> failed;
+-            static std::set<std::string> warned;
+-            const auto key = std::make_pair(reinterpret_cast<uint64_t>(ci.pStages[s].module),
+-                                            std::string(ci.pStages[s].pName ? ci.pStages[s].pName : "main"));
+-            bool known_bad;
+-            { std::lock_guard<std::mutex> g(fail_mx); known_bad = failed.count(key) != 0; }
+-            if (known_bad || !vogl_translate_stage(ci.pStages[s], tctx, &src, &err)) {
+-                if (!known_bad) {
+-                    std::lock_guard<std::mutex> g(fail_mx);
+-                    failed.insert(key);
+-                    if (warned.insert(err).second)
+-                        vogl_log_warn("CreateGraphicsPipelines: трансляция шейдера не удалась (это сообщение один раз): %s", err.c_str());
+-                }
+-                ok = false;
+-            } else {
+-                sources.push_back(std::move(src));
+-            }
+-        }
++        bool ok = translate_pipeline(ci.pStages, ci.stageCount, tctx, &pairs, &sources, &err,
++                                     "CreateGraphicsPipelines");
+         std::string log;
+         GLuint program = 0;
+         if (ok) {
+@@ -513,6 +609,7 @@
+         pl->render_pass = vogl_from<VoglRenderPass>(ci.renderPass);
+         pl->subpass = ci.subpass;
+         pl->pairs = std::move(pairs);
++        pl->ubo_as_ssbo = tctx.ubo_as_ssbo;
+         for (const auto& s : sources) pl->uses_push_constants |= s.uses_push_constants;
+         fill_fixed_state(pl, ci);
+         pl->vao = build_vao(pl, ci.pVertexInputState);
+@@ -542,13 +639,13 @@
+         auto* layout = vogl_from<VoglPipelineLayout>(ci.layout);
+         std::vector<VoglTexPair> pairs;
+         VoglTranslateContext tctx{layout, &dev->physical->caps, &pairs};
+-        VoglStageSource src;
++        std::vector<VoglStageSource> csrc;
+         std::string err, log;
+-        if (!vogl_translate_stage(ci.stage, tctx, &src, &err)) {
+-            vogl_log_warn("CreateComputePipelines: трансляция не удалась: %s", err.c_str());
++        if (!translate_pipeline(&ci.stage, 1, tctx, &pairs, &csrc, &err, "CreateComputePipelines")) {
+             overall = VK_ERROR_INITIALIZATION_FAILED;
+             continue;
+         }
++        VoglStageSource& src = csrc[0];
+         GLuint program = vogl_link_program({src}, &log);
+         if (!program) {
+             vogl_log_warn("CreateComputePipelines: %s", log.c_str());
+@@ -561,6 +658,7 @@
+         pl->layout = layout;
+         pl->pairs = std::move(pairs);
+         pl->uses_push_constants = src.uses_push_constants;
++        pl->ubo_as_ssbo = tctx.ubo_as_ssbo;
+         vogl_gl_check("CreateComputePipelines");
+         pPipelines[n] = vogl_to<VkPipeline>(pl);
+     }
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/shader.cpp v27/shader.cpp
+--- v27orig/shader.cpp	2026-12-14 15:17:09.000000000 +0000
++++ v27/shader.cpp	2026-12-16 19:37:31.572735083 +0000
+@@ -13,6 +13,7 @@
+ 
+ #include "gl_context.hpp"
+ #include "shader.hpp"
++#include "spirv_ubo_to_ssbo.hpp"
+ #include <spirv_cross/spirv_cross_c.h>
+ #include <sys/stat.h>
+ 
+@@ -97,6 +98,25 @@
+     return &layout->sets[set]->bindings[static_cast<size_t>(idx)];
+ }
+ 
++// SSBO-двойник UBO-дескриптора (см. VoglPipelineLayout::gl_ubo_alias); -1, если его нет.
++int32_t ubo_alias_base(const VoglPipelineLayout* layout, uint32_t set, uint32_t binding) {
++    if (!layout || set >= layout->sets.size() || !layout->sets[set] || set >= layout->gl_ubo_alias.size()) return -1;
++    const int idx = layout->sets[set]->index_of(binding);
++    if (idx < 0) return -1;
++    return layout->gl_ubo_alias[set][static_cast<size_t>(idx)];
++}
++
++GLint stage_ssbo_limit(const VoglGLCaps& c, VkShaderStageFlagBits s) {
++    switch (s) {
++    case VK_SHADER_STAGE_VERTEX_BIT:                  return c.max_vertex_ssbos;
++    case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:    return c.max_tess_ctrl_ssbos;
++    case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: return c.max_tess_eval_ssbos;
++    case VK_SHADER_STAGE_GEOMETRY_BIT:                return c.max_geometry_ssbos;
++    case VK_SHADER_STAGE_FRAGMENT_BIT:                return c.max_fragment_ssbos;
++    default:                                          return c.max_compute_ssbos;
++    }
++}
++
+ void dump_glsl(const char* kind, const std::string& glsl, uint32_t hash) {
+     const char* dir = std::getenv("VOGL_DUMP_SHADERS");
+     if (!dir || !dir[0]) return;
+@@ -131,8 +151,20 @@
+         return false;
+     };
+ 
++    // UBO → SSBO: блок, не выражаемый в std140, отдаём драйверу как storage-блок.
++    std::vector<uint32_t> rewritten;
++    const std::vector<uint32_t>* spirv = &module->code;
++    if (ctx.ubo_as_ssbo) {
++        uint32_t converted = 0;
++        std::string rerr;
++        if (!vogl_spv::rewrite_ubo_to_ssbo(module->code, &rewritten, &converted, &rerr))
++            return fail(("переписывание UBO→SSBO: " + rerr).c_str());
++        spirv = &rewritten;
++        vogl_log_debug("UBO→SSBO: стадия %s, переписано переменных: %u", stage_name(vk_stage), converted);
++    }
++
+     spvc_parsed_ir ir = nullptr;
+-    if (spvc_context_parse_spirv(sctx, module->code.data(), module->code.size(), &ir) != SPVC_SUCCESS)
++    if (spvc_context_parse_spirv(sctx, spirv->data(), spirv->size(), &ir) != SPVC_SUCCESS)
+         return fail("разбор SPIR-V");
+ 
+     spvc_compiler comp = nullptr;
+@@ -181,14 +213,21 @@
+     const spvc_reflected_resource* list = nullptr;
+     size_t count = 0;
+ 
+-    auto remap = [&](spvc_resource_type type, VoglDescClass expect, const char* what) -> bool {
++    auto remap = [&](spvc_resource_type type, VoglDescClass expect, const char* what,
++                     bool allow_ubo_alias = false) -> bool {
+         spvc_resources_get_resource_list_for_type(res, type, &list, &count);
+         for (size_t i = 0; i < count; ++i) {
+             const uint32_t set = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationDescriptorSet);
+             const uint32_t bnd = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationBinding);
+             int32_t base = -1;
+             const VoglBindingInfo* b = find_binding(ctx.layout, set, bnd, &base);
+-            if (!b || base < 0 || vogl_desc_class(b->type) != expect) {
++            VoglDescClass cls = b ? vogl_desc_class(b->type) : VoglDescClass::None;
++            if (b && allow_ubo_alias && expect == VoglDescClass::Ssbo && cls == VoglDescClass::Ubo) {
++                // Бывший UBO: слот берём из пространства SSBO (двойник), одинаковый во всех стадиях.
++                base = ubo_alias_base(ctx.layout, set, bnd);
++                cls = VoglDescClass::Ssbo;
++            }
++            if (!b || base < 0 || cls != expect) {
+                 *error = std::string("ресурс (") + what + ") set=" + std::to_string(set) +
+                          " binding=" + std::to_string(bnd) + " не найден в pipeline layout или имеет другой тип";
+                 return false;
+@@ -200,11 +239,28 @@
+     };
+ 
+     bool ok = remap(SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, VoglDescClass::Ubo, "uniform buffer") &&
+-              remap(SPVC_RESOURCE_TYPE_STORAGE_BUFFER, VoglDescClass::Ssbo, "storage buffer") &&
++              remap(SPVC_RESOURCE_TYPE_STORAGE_BUFFER, VoglDescClass::Ssbo, "storage buffer", ctx.ubo_as_ssbo) &&
+               remap(SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, VoglDescClass::Texture, "combined image sampler") &&
+               remap(SPVC_RESOURCE_TYPE_STORAGE_IMAGE, VoglDescClass::Image, "storage image");
+     if (!ok) { spvc_context_destroy(sctx); return false; }
+ 
++    {   // Сколько storage-блоков использует стадия (массив блоков занимает по слоту на элемент).
++        spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count);
++        uint32_t blocks = 0;
++        for (size_t i = 0; i < count; ++i) {
++            spvc_type t = spvc_compiler_get_type_handle(comp, list[i].type_id);
++            blocks += spvc_type_get_num_array_dimensions(t) > 0 ? std::max(1u, spvc_type_get_array_dimension(t, 0)) : 1u;
++        }
++        out->storage_blocks = blocks;
++        const GLint limit = stage_ssbo_limit(*ctx.caps, vk_stage);
++        if (ctx.ubo_as_ssbo && static_cast<GLint>(blocks) > limit) {
++            *error = std::string("UBO→SSBO невозможно: стадия ") + stage_name(vk_stage) + " использует " +
++                     std::to_string(blocks) + " storage-блоков, лимит драйвера " + std::to_string(limit);
++            spvc_context_destroy(sctx);
++            return false;
++        }
++    }
++
+     // Subpass inputs не поддерживаются.
+     spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_SUBPASS_INPUT, &list, &count);
+     if (count > 0) {
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/shader.hpp v27/shader.hpp
+--- v27orig/shader.hpp	2026-12-13 03:06:08.000000000 +0000
++++ v27/shader.hpp	2026-12-16 19:37:15.877344825 +0000
+@@ -9,6 +9,7 @@
+     std::string glsl;
+     GLenum gl_stage = 0;
+     bool uses_push_constants = false;
++    uint32_t storage_blocks = 0;      // число storage-блоков стадии (после возможного UBO→SSBO)
+ };
+ 
+ struct VoglTranslateContext {
+@@ -20,6 +21,9 @@
+     // vogl_flip_y (умножает gl_Position.y) для viewport с отрицательной высотой
+     // (VK_KHR_maintenance1 / Vulkan 1.1).
+     bool inject_flip_y = false;
++    // Все Uniform-блоки переписываются в storage-блоки (spirv_ubo_to_ssbo.hpp); привязки берутся
++    // из layout->gl_ubo_alias. Включается pipeline.cpp при ошибке «Buffer block cannot be expressed».
++    bool ubo_as_ssbo = false;
+ };
+ 
+ // Транслирует одну стадию. Возвращает false и заполняет *error при ошибке.
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/spirv_ubo_to_ssbo.hpp v27/spirv_ubo_to_ssbo.hpp
+--- v27orig/spirv_ubo_to_ssbo.hpp	1970-01-01 00:00:00.000000000 +0000
++++ v27/spirv_ubo_to_ssbo.hpp	2026-12-16 19:36:24.644688311 +0000
+@@ -0,0 +1,135 @@
++#pragma once
++// ─────────────────────────────────────────────────────────────────────────────
++// spirv_ubo_to_ssbo.hpp — переписчик SPIR-V: uniform-блоки → storage-блоки.
++//
++// Зачем. SPIRV-Cross печатает UBO только в std140 (или scalar/enhanced layouts), а
++// Vulkan-шейдеры (особенно из HLSL) часто имеют смещения/страйды, которые std140 не
++// выражают («Buffer block cannot be expressed as any of std430, std140, scalar ...»).
++// SSBO допускает std430 (массивы скаляров со страйдом 4, vec2 и т.д.), поэтому такой
++// блок можно отдать драйверу как `buffer`.
++//
++// Что делает. Для каждой переменной класса Uniform, чей тип (через массивы) — struct
++// с декорацией Block, заменяет декорацию структуры Block → BufferBlock (так SSBO
++// кодируется в SPIR-V ≤ 1.3 и принимается SPIRV-Cross для любой версии) и добавляет
++// переменной NonWritable (блок остаётся «только для чтения»). Offset / ArrayStride /
++// MatrixStride / DescriptorSet / Binding сохраняются. Push constants (класс
++// PushConstant) не затрагиваются.
++//
++// Модуль только std — тестируется отдельно (tests/spirv_rewrite_test.cpp).
++// ─────────────────────────────────────────────────────────────────────────────
++
++#include <cstdint>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace vogl_spv {
++
++namespace op {
++constexpr uint32_t Decorate = 71, MemberDecorate = 72, DecorationGroup = 73, GroupDecorate = 74,
++                   GroupMemberDecorate = 75, DecorateId = 332, DecorateString = 5632,
++                   MemberDecorateString = 5633, TypeArray = 28, TypeRuntimeArray = 29,
++                   TypeStruct = 30, TypePointer = 32, Variable = 59;
++}
++constexpr uint32_t kDecBlock = 2, kDecBufferBlock = 3, kDecNonWritable = 24;
++constexpr uint32_t kClassUniform = 2, kClassPushConstant = 9;
++
++inline bool is_annotation(uint32_t opcode) {
++    return opcode == op::Decorate || opcode == op::MemberDecorate || opcode == op::DecorationGroup ||
++           opcode == op::GroupDecorate || opcode == op::GroupMemberDecorate || opcode == op::DecorateId ||
++           opcode == op::DecorateString || opcode == op::MemberDecorateString;
++}
++
++// Возвращает false и заполняет *error только при некорректном модуле или конфликте
++// (struct одновременно в Uniform- и PushConstant-переменной). *converted — число
++// переписанных переменных; если 0, *out == in.
++inline bool rewrite_ubo_to_ssbo(const std::vector<uint32_t>& in, std::vector<uint32_t>* out,
++                                uint32_t* converted, std::string* error)
++{
++    *out = in;
++    *converted = 0;
++    if (in.size() < 5 || in[0] != 0x07230203u) { *error = "не SPIR-V (magic)"; return false; }
++
++    std::unordered_map<uint32_t, uint32_t> ptr_class, ptr_pointee;   // id указателя → класс / тип
++    std::unordered_map<uint32_t, uint32_t> array_elem;               // id массива → тип элемента
++    std::unordered_set<uint32_t> structs, block_structs, buffer_block_structs, nonwritable_vars;
++    struct Var { uint32_t id, ptr_type, cls; };
++    std::vector<Var> vars;
++    size_t annotation_end = 5;
++
++    for (size_t i = 5; i < in.size();) {
++        const uint32_t wc = in[i] >> 16, opc = in[i] & 0xFFFFu;
++        if (wc == 0 || i + wc > in.size()) { *error = "битая длина инструкции SPIR-V"; return false; }
++        const uint32_t* w = &in[i];
++        switch (opc) {
++        case op::TypePointer:      if (wc >= 4) { ptr_class[w[1]] = w[2]; ptr_pointee[w[1]] = w[3]; } break;
++        case op::TypeArray:        if (wc >= 4) array_elem[w[1]] = w[2]; break;
++        case op::TypeRuntimeArray: if (wc >= 3) array_elem[w[1]] = w[2]; break;
++        case op::TypeStruct:       if (wc >= 2) structs.insert(w[1]); break;
++        case op::Variable:         if (wc >= 4) vars.push_back({w[2], w[1], w[3]}); break;
++        case op::Decorate:
++            if (wc >= 3) {
++                if (w[2] == kDecBlock) block_structs.insert(w[1]);
++                else if (w[2] == kDecBufferBlock) buffer_block_structs.insert(w[1]);
++                else if (w[2] == kDecNonWritable) nonwritable_vars.insert(w[1]);
++            }
++            break;
++        default: break;
++        }
++        if (is_annotation(opc)) annotation_end = i + wc;
++        i += wc;
++    }
++
++    auto block_of = [&](uint32_t ptr_type) -> uint32_t {      // 0, если это не блок
++        auto p = ptr_pointee.find(ptr_type);
++        if (p == ptr_pointee.end()) return 0;
++        uint32_t t = p->second;
++        for (int depth = 0; depth < 8; ++depth) {              // массивы блоков
++            auto a = array_elem.find(t);
++            if (a == array_elem.end()) break;
++            t = a->second;
++        }
++        return structs.count(t) ? t : 0;
++    };
++
++    std::unordered_set<uint32_t> convert_structs, push_structs;
++    std::vector<uint32_t> convert_vars;
++    for (const Var& v : vars) {
++        const uint32_t s = block_of(v.ptr_type);
++        if (!s) continue;
++        if (v.cls == kClassPushConstant) push_structs.insert(s);
++        else if (v.cls == kClassUniform && block_structs.count(s) && !buffer_block_structs.count(s)) {
++            convert_structs.insert(s);
++            convert_vars.push_back(v.id);
++        }
++    }
++    for (uint32_t s : convert_structs) {
++        if (push_structs.count(s)) {
++            *error = "struct %" + std::to_string(s) + " используется и как Uniform-блок, и как push constants";
++            return false;
++        }
++    }
++    if (convert_vars.empty()) return true;
++
++    // 1) Block → BufferBlock.
++    for (size_t i = 5; i < out->size();) {
++        const uint32_t wc = (*out)[i] >> 16, opc = (*out)[i] & 0xFFFFu;
++        if (opc == op::Decorate && wc >= 3 && (*out)[i + 2] == kDecBlock && convert_structs.count((*out)[i + 1]))
++            (*out)[i + 2] = kDecBufferBlock;
++        i += wc;
++    }
++    // 2) NonWritable для переменных (после последней аннотации).
++    std::vector<uint32_t> extra;
++    for (uint32_t id : convert_vars) {
++        if (nonwritable_vars.count(id)) continue;
++        extra.push_back((3u << 16) | op::Decorate);
++        extra.push_back(id);
++        extra.push_back(kDecNonWritable);
++    }
++    out->insert(out->begin() + static_cast<std::ptrdiff_t>(annotation_end), extra.begin(), extra.end());
++    *converted = static_cast<uint32_t>(convert_vars.size());
++    return true;
++}
++
++} // namespace vogl_spv
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/tests/spirv_rewrite_test.cpp v27/tests/spirv_rewrite_test.cpp
+--- v27orig/tests/spirv_rewrite_test.cpp	1970-01-01 00:00:00.000000000 +0000
++++ v27/tests/spirv_rewrite_test.cpp	2026-12-16 19:36:35.925739294 +0000
+@@ -0,0 +1,136 @@
++// Тест переписчика UBO → SSBO на вручную собранном SPIR-V (без glslang/SPIRV-Cross).
++#include "../spirv_ubo_to_ssbo.hpp"
++#include <cstdio>
++#include <cstring>
++
++using namespace vogl_spv;
++static int g_fail = 0;
++#define EXPECT(c, ...) do { if (!(c)) { ++g_fail; std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); std::fprintf(stderr, __VA_ARGS__); std::fputc('\n', stderr);} } while (0)
++
++static void emit(std::vector<uint32_t>& m, uint32_t opc, std::initializer_list<uint32_t> ops) {
++    m.push_back((static_cast<uint32_t>(ops.size() + 1) << 16) | opc);
++    for (uint32_t o : ops) m.push_back(o);
++}
++
++// ids: 1 main, 2 void, 3 fn, 4 float, 5 UBO struct, 6 ptr(Uniform,5), 7 var ubo (set0 bind1),
++// 8 PC struct, 9 ptr(PushConstant,8), 10 var pc, 11 uint, 12 const 2, 13 struct (array elem), 14 array[2] of 13,
++// 15 ptr(Uniform,14), 16 var array-of-blocks (set0 bind3), 17 label, 18 ptr(Uniform,float) — результат access chain
++static std::vector<uint32_t> build(bool share_with_pc) {
++    std::vector<uint32_t> m = {0x07230203u, 0x00010000u, 0, 23, 0};
++    emit(m, 17, {1});                                   // OpCapability Shader
++    emit(m, 14, {0, 1});                                // OpMemoryModel Logical GLSL450
++    emit(m, 15, {5, 1, 0x6e69616du, 0});                // OpEntryPoint GLCompute %1 "main"
++    emit(m, 16, {1, 17, 1, 1, 1});                      // LocalSize 1 1 1
++    // аннотации
++    emit(m, 71, {5, 2});                                // Block %5
++    emit(m, 72, {5, 0, 35, 0});                         // member 0 Offset 0
++    emit(m, 71, {7, 34, 0});                            // DescriptorSet 0
++    emit(m, 71, {7, 33, 1});                            // Binding 1
++    emit(m, 71, {8, 2});                                // Block %8 (push constants)
++    emit(m, 72, {8, 0, 35, 0});
++    emit(m, 71, {13, 2});                               // Block %13 (массив блоков)
++    emit(m, 72, {13, 0, 35, 0});
++    emit(m, 71, {16, 34, 0});
++    emit(m, 71, {16, 33, 3});
++    // типы
++    emit(m, 19, {2});                                   // void
++    emit(m, 33, {3, 2});                                // fn
++    emit(m, 22, {4, 32});                               // float
++    emit(m, 30, {5, 4});                                // struct {float}
++    emit(m, 32, {6, kClassUniform, 5});
++    emit(m, 59, {6, 7, kClassUniform});
++    emit(m, 30, {8, 4});
++    emit(m, 32, {9, kClassPushConstant, 8});
++    emit(m, 59, {9, 10, kClassPushConstant});
++    emit(m, 21, {11, 32, 0});                           // uint
++    emit(m, 43, {11, 12, 2});                           // const 2
++    emit(m, 30, {13, 4});
++    emit(m, 28, {14, 13, 12});                          // array[2] of struct
++    emit(m, 32, {15, kClassUniform, 14});
++    emit(m, 59, {15, 16, kClassUniform});
++    emit(m, 32, {18, kClassUniform, 4});
++    if (share_with_pc) {                                // struct %8 (Block, push constants) ещё и как Uniform-блок
++        emit(m, 32, {21, kClassUniform, 8});
++        emit(m, 59, {21, 22, kClassUniform});
++    }
++    // функция
++    emit(m, 54, {2, 1, 0, 3});
++    emit(m, 248, {17});
++    emit(m, 253, {});
++    emit(m, 56, {});
++    return m;
++}
++
++static std::vector<std::vector<uint32_t>> decos(const std::vector<uint32_t>& m, uint32_t target) {
++    std::vector<std::vector<uint32_t>> r;
++    for (size_t i = 5; i < m.size();) {
++        const uint32_t wc = m[i] >> 16, opc = m[i] & 0xFFFF;
++        if (opc == 71 && m[i + 1] == target) r.emplace_back(m.begin() + i + 2, m.begin() + i + wc);
++        i += wc;
++    }
++    return r;
++}
++static bool has(const std::vector<std::vector<uint32_t>>& d, uint32_t dec) {
++    for (auto& x : d) if (!x.empty() && x[0] == dec) return true;
++    return false;
++}
++
++int main() {
++    // 1. Обычный случай: UBO и массив UBO конвертируются, push constants — нет.
++    {
++        auto in = build(false), out = in;
++        uint32_t n = 0; std::string err;
++        EXPECT(rewrite_ubo_to_ssbo(in, &out, &n, &err), "rewrite: %s", err.c_str());
++        EXPECT(n == 2, "ожидалось 2 переменных, получено %u", n);
++        EXPECT(has(decos(out, 5), kDecBufferBlock) && !has(decos(out, 5), kDecBlock), "UBO struct должен стать BufferBlock");
++        EXPECT(has(decos(out, 13), kDecBufferBlock) && !has(decos(out, 13), kDecBlock), "struct массива блоков → BufferBlock");
++        EXPECT(has(decos(out, 8), kDecBlock) && !has(decos(out, 8), kDecBufferBlock), "push constants должны остаться Block");
++        EXPECT(has(decos(out, 7), kDecNonWritable) && has(decos(out, 16), kDecNonWritable), "NonWritable на переменных");
++        EXPECT(has(decos(out, 7), 34) && has(decos(out, 7), 33), "DescriptorSet/Binding должны сохраниться");
++        EXPECT(out.size() == in.size() + 6, "размер: +2 инструкции по 3 слова, а не %zd", static_cast<long>(out.size()) - static_cast<long>(in.size()));
++        // Member Offset не тронут
++        bool off = false;
++        for (size_t i = 5; i < out.size();) {
++            const uint32_t wc = out[i] >> 16, opc = out[i] & 0xFFFF;
++            if (opc == 72 && out[i + 1] == 5 && out[i + 3] == 35 && out[i + 4] == 0) off = true;
++            i += wc;
++        }
++        EXPECT(off, "Offset участника потерян");
++        // Новые аннотации стоят ДО первой типовой инструкции (OpTypeVoid = 19)
++        size_t first_type = 0, last_nw = 0;
++        for (size_t i = 5; i < out.size();) {
++            const uint32_t wc = out[i] >> 16, opc = out[i] & 0xFFFF;
++            if (opc == 19 && !first_type) first_type = i;
++            if (opc == 71 && out[i + 2] == kDecNonWritable) last_nw = i;
++            i += wc;
++        }
++        EXPECT(last_nw && first_type && last_nw < first_type, "NonWritable должен быть в секции аннотаций");
++        // Идемпотентность: повторный прогон ничего не меняет
++        std::vector<uint32_t> out2; uint32_t n2 = 0;
++        EXPECT(rewrite_ubo_to_ssbo(out, &out2, &n2, &err) && n2 == 0 && out2 == out, "повторный прогон должен быть no-op");
++    }
++    // 2. Конфликт: struct и в Uniform, и в PushConstant → ошибка.
++    {
++        auto in = build(true);
++        std::vector<uint32_t> out; uint32_t n = 0; std::string err;
++        EXPECT(!rewrite_ubo_to_ssbo(in, &out, &n, &err), "struct в Uniform и PushConstant одновременно должен давать ошибку");
++        EXPECT(err.find("push constants") != std::string::npos, "текст ошибки: %s", err.c_str());
++    }
++    // 3. Мусор.
++    {
++        std::vector<uint32_t> bad = {0x07230203u, 0, 0, 1, 0, (0u << 16) | 71}, out; uint32_t n = 0; std::string err;
++        EXPECT(!rewrite_ubo_to_ssbo(bad, &out, &n, &err), "битый модуль должен отклоняться");
++        std::vector<uint32_t> notspv = {1, 2, 3, 4, 5}; err.clear();
++        EXPECT(!rewrite_ubo_to_ssbo(notspv, &out, &n, &err), "не-SPIR-V должен отклоняться");
++    }
++    // 4. Модуль без UBO — без изменений.
++    {
++        std::vector<uint32_t> m = {0x07230203u, 0x00010000u, 0, 3, 0};
++        emit(m, 17, {1}); emit(m, 14, {0, 1});
++        std::vector<uint32_t> out; uint32_t n = 9; std::string err;
++        EXPECT(rewrite_ubo_to_ssbo(m, &out, &n, &err) && n == 0 && out == m, "модуль без UBO менять нельзя");
++    }
++    if (g_fail) { std::printf("spirv_rewrite_test: FAILED (%d)\n", g_fail); return 1; }
++    std::printf("spirv_rewrite_test: OK\n");
++    return 0;
++}
+diff -ruN '--exclude=logs' '--exclude=reports' '--exclude=diagnostics' v27orig/vogl_objects.hpp v27/vogl_objects.hpp
+--- v27orig/vogl_objects.hpp	2026-12-13 03:06:08.000000000 +0000
++++ v27/vogl_objects.hpp	2026-12-16 19:37:15.877004765 +0000
+@@ -89,6 +89,11 @@
+     GLint max_vertex_attrib_stride = 2048;
+     GLint max_vertex_ssbos = 0;
+     GLint max_fragment_ssbos = 0;
++    GLint max_geometry_ssbos = 0;
++    GLint max_tess_ctrl_ssbos = 0;
++    GLint max_tess_eval_ssbos = 0;
++    GLint max_compute_ssbos = 0;
++    GLint max_combined_ssbos = 0;
+ 
+     uint32_t color_samples_mask = 1;   // VkSampleCountFlags
+     uint32_t depth_samples_mask = 1;
+@@ -304,6 +309,12 @@
+     // Хранятся здесь (а не в DescriptorSetLayout), т.к. один set layout может
+     // входить в разные pipeline layout с разной нумерацией.
+     std::vector<std::vector<int32_t>> gl_base;
++    // SSBO-слоты-«двойники» для UBO-дескрипторов: gl_ubo_alias[set][индекс binding], -1 = не UBO.
++    // Нужны, когда шейдеры pipeline-а переведены UBO→SSBO (блок не выражается в std140):
++    // такой UBO-дескриптор привязывается к GL_SHADER_STORAGE_BUFFER в слот-двойник.
++    // Слоты выделяются после всех настоящих SSBO, одинаково для всех стадий.
++    std::vector<std::vector<int32_t>> gl_ubo_alias;
++    uint32_t ubo_alias_total = 0;
+     uint32_t push_size = 0;
+     uint32_t pc_ubo_binding = 0;              // UBO-слот под push constants
+     uint32_t next_texture_unit = 0;           // первые свободные юниты
+@@ -419,6 +430,7 @@
+     GLuint vao = 0;
+     std::vector<VkVertexInputBindingDescription> vertex_bindings;
+     bool uses_push_constants = false;
++    bool ubo_as_ssbo = false;         // все UBO этого pipeline переведены в SSBO (layout.gl_ubo_alias)
+     GLint base_instance_loc = -1;     // uniform SPIRV_Cross_BaseInstance (если есть)
+     GLint flip_y_loc = -1;            // uniform vogl_flip_y (есть, если VS — последняя стадия)
+ };

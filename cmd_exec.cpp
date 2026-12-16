@@ -970,7 +970,17 @@ private:
                     switch (bi.type) {
                     case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
                     case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-                        bind_range(GL_UNIFORM_BUFFER, idx, d.buffer, d.offset + dyn_off, d.range, caps_.max_ubo_size);
+                        if (p->ubo_as_ssbo) {
+                            // Шейдеры pipeline-а переведены UBO→SSBO: буфер идёт в слот-двойник
+                            // пространства SSBO (одинаковый для всех стадий).
+                            const int32_t alias = L->gl_ubo_alias[s][b];
+                            if (alias >= 0)
+                                bind_range(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(alias) + e, d.buffer,
+                                           d.offset + dyn_off, d.range,
+                                           static_cast<GLint>(std::min<int64_t>(caps_.max_ssbo_size, 0x7FFFFFFF)));
+                        } else {
+                            bind_range(GL_UNIFORM_BUFFER, idx, d.buffer, d.offset + dyn_off, d.range, caps_.max_ubo_size);
+                        }
                         break;
                     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
@@ -1008,8 +1018,20 @@ private:
 
         // Пары separate image + sampler.
         for (const VoglTexPair& tp : p->pairs) {
-            if (tp.img_set >= 8 || tp.smp_set >= 8) continue;
+            const bool dummy_smp = tp.smp_set == UINT32_MAX;
+            if (tp.img_set >= 8 || (!dummy_smp && tp.smp_set >= 8)) continue;
             VoglDescriptorSet* is = sets[tp.img_set].set;
+            if (dummy_smp) {
+                if (!is) continue;
+                const int ib0 = is->layout->index_of(tp.img_binding);
+                if (ib0 < 0) continue;
+                const auto& iv0 = is->slots[static_cast<size_t>(ib0)];
+                for (uint32_t e = 0; e < tp.count && e < iv0.size(); ++e) {
+                    glBindTextureUnit(tp.unit + e, iv0[e].view ? iv0[e].view->tex : dev_->dummy_tex_2d);
+                    glBindSampler(tp.unit + e, dev_->dummy_sampler);
+                }
+                continue;
+            }
             VoglDescriptorSet* ss = sets[tp.smp_set].set;
             if (!is || !ss) continue;
             const int ib = is->layout->index_of(tp.img_binding);

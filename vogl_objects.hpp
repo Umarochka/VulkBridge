@@ -89,6 +89,11 @@ struct VoglGLCaps {
     GLint max_vertex_attrib_stride = 2048;
     GLint max_vertex_ssbos = 0;
     GLint max_fragment_ssbos = 0;
+    GLint max_geometry_ssbos = 0;
+    GLint max_tess_ctrl_ssbos = 0;
+    GLint max_tess_eval_ssbos = 0;
+    GLint max_compute_ssbos = 0;
+    GLint max_combined_ssbos = 0;
 
     uint32_t color_samples_mask = 1;   // VkSampleCountFlags
     uint32_t depth_samples_mask = 1;
@@ -304,6 +309,12 @@ struct VoglPipelineLayout {
     // Хранятся здесь (а не в DescriptorSetLayout), т.к. один set layout может
     // входить в разные pipeline layout с разной нумерацией.
     std::vector<std::vector<int32_t>> gl_base;
+    // SSBO-слоты-«двойники» для UBO-дескрипторов: gl_ubo_alias[set][индекс binding], -1 = не UBO.
+    // Нужны, когда шейдеры pipeline-а переведены UBO→SSBO (блок не выражается в std140):
+    // такой UBO-дескриптор привязывается к GL_SHADER_STORAGE_BUFFER в слот-двойник.
+    // Слоты выделяются после всех настоящих SSBO, одинаково для всех стадий.
+    std::vector<std::vector<int32_t>> gl_ubo_alias;
+    uint32_t ubo_alias_total = 0;
     uint32_t push_size = 0;
     uint32_t pc_ubo_binding = 0;              // UBO-слот под push constants
     uint32_t next_texture_unit = 0;           // первые свободные юниты
@@ -419,6 +430,7 @@ struct VoglPipeline {
     GLuint vao = 0;
     std::vector<VkVertexInputBindingDescription> vertex_bindings;
     bool uses_push_constants = false;
+    bool ubo_as_ssbo = false;         // все UBO этого pipeline переведены в SSBO (layout.gl_ubo_alias)
     GLint base_instance_loc = -1;     // uniform SPIRV_Cross_BaseInstance (если есть)
     GLint flip_y_loc = -1;            // uniform vogl_flip_y (есть, если VS — последняя стадия)
 };

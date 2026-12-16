@@ -32,3 +32,13 @@ steamapps/
 
 # Generated reports
 reports/
+
+# Local source backups
+*.before_*
+*.bak_*
+shader.cpp.before*
+shader.cpp.bak*
+
+# Local build directory
+build-clean/
+build-release/

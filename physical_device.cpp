@@ -94,6 +94,19 @@ void vogl_physical_device_query_gl(VoglPhysicalDevice* phys) {
     c.max_vertex_attrib_stride = geti(GL_MAX_VERTEX_ATTRIB_STRIDE);
     c.max_vertex_ssbos = geti(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS);
     c.max_fragment_ssbos = geti(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS);
+    c.max_geometry_ssbos = geti(GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS);
+    c.max_tess_ctrl_ssbos = geti(GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS);
+    c.max_tess_eval_ssbos = geti(GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS);
+    c.max_compute_ssbos = geti(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS);
+    c.max_combined_ssbos = geti(GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS);
+    vogl_log_info("Лимиты SSBO: MAX_VERTEX_SHADER_STORAGE_BLOCKS=%d MAX_FRAGMENT_SHADER_STORAGE_BLOCKS=%d "
+                  "MAX_GEOMETRY_SHADER_STORAGE_BLOCKS=%d MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS=%d "
+                  "MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS=%d MAX_COMPUTE_SHADER_STORAGE_BLOCKS=%d "
+                  "MAX_COMBINED_SHADER_STORAGE_BLOCKS=%d MAX_SHADER_STORAGE_BUFFER_BINDINGS=%d "
+                  "MAX_SHADER_STORAGE_BLOCK_SIZE=%d SSBO_ALIGN=%d UBO_ALIGN=%d",
+                  c.max_vertex_ssbos, c.max_fragment_ssbos, c.max_geometry_ssbos, c.max_tess_ctrl_ssbos,
+                  c.max_tess_eval_ssbos, c.max_compute_ssbos, c.max_combined_ssbos, c.max_ssbo_bindings,
+                  c.max_ssbo_size, c.ssbo_align, c.ubo_align);
     c.color_samples_mask = sample_mask_for(GL_RGBA8);
     c.depth_samples_mask = sample_mask_for(GL_DEPTH24_STENCIL8) & c.color_samples_mask;
     if (c.depth_samples_mask == 0) c.depth_samples_mask = 1;

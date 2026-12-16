@@ -1,3 +1,5 @@
+#include <mutex>
+#include <set>
 // ─────────────────────────────────────────────────────────────────────────────
 // pipeline.cpp — descriptor set layout/pool/set, pipeline layout, graphics &
 //                compute pipeline, pipeline cache, render pass, framebuffer.
@@ -82,6 +84,24 @@ VkResult VKAPI_CALL vogl_CreatePipelineLayout(
             }
         }
         l->gl_base.push_back(std::move(bases));
+    }
+    {   // Двойники UBO в пространстве SSBO (после всех настоящих SSBO).
+        uint32_t alias_next = ssbo;
+        for (auto* sl : l->sets) {
+            std::vector<int32_t> aliases;
+            if (sl) {
+                for (const auto& b : sl->bindings) {
+                    if (vogl_desc_class(b.type) == VoglDescClass::Ubo) {
+                        aliases.push_back(static_cast<int32_t>(alias_next));
+                        alias_next += b.count;
+                    } else {
+                        aliases.push_back(-1);
+                    }
+                }
+            }
+            l->gl_ubo_alias.push_back(std::move(aliases));
+        }
+        l->ubo_alias_total = alias_next - ssbo;
     }
     for (uint32_t i = 0; i < pInfo->pushConstantRangeCount; ++i) {
         l->push_ranges.push_back(pInfo->pPushConstantRanges[i]);
@@ -437,6 +457,105 @@ GLuint build_vao(VoglPipeline* pl, const VkPipelineVertexInputStateCreateInfo* v
     return vao;
 }
 
+
+// ── Трансляция стадий с запасным путём UBO→SSBO ──────────────────────────
+// Блок, который SPIRV-Cross не может выразить в std140/std430/scalar («Buffer block cannot
+// be expressed ...»), переводится в storage-блок (spirv_ubo_to_ssbo.hpp). Решение принимается
+// для pipeline ЦЕЛИКОМ: все UBO всех стадий становятся SSBO со слотами-двойниками
+// (VoglPipelineLayout::gl_ubo_alias), поэтому привязка не расходится между стадиями.
+struct TranslateCache {
+    std::mutex mx;
+    std::set<std::pair<uint64_t, std::string>> failed;      // модуль+точка входа, не транслируемые вовсе
+    std::set<std::pair<uint64_t, std::string>> need_ssbo;   // модули, которым нужен UBO→SSBO
+    std::set<std::string> warned;
+};
+TranslateCache& tcache() { static TranslateCache c; return c; }
+
+using StageKey = std::pair<uint64_t, std::string>;
+StageKey stage_key(const VkPipelineShaderStageCreateInfo& st) {
+    return {reinterpret_cast<uint64_t>(st.module), std::string(st.pName ? st.pName : "main")};
+}
+
+bool is_block_inexpressible(const std::string& e) {
+    return e.find("cannot be expressed") != std::string::npos;
+}
+
+// Транслирует стадии. *retry_as_ssbo = true: нужна повторная попытка в режиме UBO→SSBO.
+bool translate_stages(const VkPipelineShaderStageCreateInfo* st, uint32_t n, VoglTranslateContext& tctx,
+                      std::vector<VoglStageSource>* sources, std::string* err, bool* retry_as_ssbo,
+                      const char* who)
+{
+    TranslateCache& c = tcache();
+    for (uint32_t s = 0; s < n; ++s) {
+        const StageKey key = stage_key(st[s]);
+        bool known_bad;
+        { std::lock_guard<std::mutex> g(c.mx); known_bad = c.failed.count(key) != 0; }
+        VoglStageSource src;
+        if (known_bad) { *err = "трансляция этого модуля уже не удавалась"; return false; }
+        if (!vogl_translate_stage(st[s], tctx, &src, err)) {
+            if (!tctx.ubo_as_ssbo && is_block_inexpressible(*err)) { *retry_as_ssbo = true; return false; }
+            std::lock_guard<std::mutex> g(c.mx);
+            c.failed.insert(key);
+            if (c.warned.insert(*err).second)
+                vogl_log_warn("%s: трансляция шейдера не удалась%s (это сообщение один раз): %s", who,
+                              tctx.ubo_as_ssbo ? " даже после UBO→SSBO" : "", err->c_str());
+            return false;
+        }
+        sources->push_back(std::move(src));
+    }
+    return true;
+}
+
+// Полная трансляция pipeline: сначала обычный режим (или сразу UBO→SSBO для модулей,
+// которым он уже требовался), при «Buffer block cannot be expressed» — повтор в режиме UBO→SSBO.
+bool translate_pipeline(const VkPipelineShaderStageCreateInfo* st, uint32_t n, VoglTranslateContext& tctx,
+                        std::vector<VoglTexPair>* pairs, std::vector<VoglStageSource>* sources,
+                        std::string* err, const char* who)
+{
+    TranslateCache& c = tcache();
+    bool as_ssbo = false;
+    { std::lock_guard<std::mutex> g(c.mx); for (uint32_t s = 0; s < n; ++s) as_ssbo |= c.need_ssbo.count(stage_key(st[s])) != 0; }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        tctx.ubo_as_ssbo = as_ssbo;
+        pairs->clear(); sources->clear(); err->clear();
+        bool retry = false;
+        if (translate_stages(st, n, tctx, sources, err, &retry, who)) break;
+        if (!retry || as_ssbo) return false;
+        as_ssbo = true;
+    }
+    if (!as_ssbo) return true;
+
+    // Режим UBO→SSBO: проверяем, что он реализуем на этом драйвере.
+    const VoglPipelineLayout* L = tctx.layout;
+    const VoglGLCaps& caps = *tctx.caps;
+    uint32_t total_blocks = 0;
+    for (const auto& s : *sources) total_blocks += s.storage_blocks;
+    if (!L || static_cast<GLint>(L->next_ssbo + L->ubo_alias_total) > caps.max_ssbo_bindings) {
+        *err = "UBO→SSBO невозможно: слотов SSBO нужно " + std::to_string(L ? L->next_ssbo + L->ubo_alias_total : 0) +
+               ", лимит драйвера " + std::to_string(caps.max_ssbo_bindings);
+        return false;
+    }
+    if (caps.max_combined_ssbos > 0 && static_cast<GLint>(total_blocks) > caps.max_combined_ssbos) {
+        *err = "UBO→SSBO невозможно: storage-блоков во всех стадиях " + std::to_string(total_blocks) +
+               ", лимит MAX_COMBINED_SHADER_STORAGE_BLOCKS=" + std::to_string(caps.max_combined_ssbos);
+        return false;
+    }
+    if (caps.ssbo_align > caps.ubo_align || caps.ubo_align % caps.ssbo_align != 0) {
+        *err = "UBO→SSBO невозможно: выравнивание смещений SSBO (" + std::to_string(caps.ssbo_align) +
+               ") строже, чем UBO (" + std::to_string(caps.ubo_align) + ")";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> g(c.mx);
+        for (uint32_t s = 0; s < n; ++s) c.need_ssbo.insert(stage_key(st[s]));
+        if (c.warned.insert("ubo2ssbo-info").second)
+            vogl_log_info("%s: часть uniform-блоков не выражается в std140 — pipeline использует UBO→SSBO "
+                          "(это сообщение один раз)", who);
+    }
+    return true;
+}
+
 } // namespace
 
 VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
@@ -470,16 +589,8 @@ VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
         }
         std::vector<VoglStageSource> sources;
         std::string err;
-        bool ok = true;
-        for (uint32_t s = 0; s < ci.stageCount && ok; ++s) {
-            VoglStageSource src;
-            if (!vogl_translate_stage(ci.pStages[s], tctx, &src, &err)) {
-                vogl_log_warn("CreateGraphicsPipelines: трансляция шейдера не удалась: %s", err.c_str());
-                ok = false;
-            } else {
-                sources.push_back(std::move(src));
-            }
-        }
+        bool ok = translate_pipeline(ci.pStages, ci.stageCount, tctx, &pairs, &sources, &err,
+                                     "CreateGraphicsPipelines");
         std::string log;
         GLuint program = 0;
         if (ok) {
@@ -498,6 +609,7 @@ VkResult VKAPI_CALL vogl_CreateGraphicsPipelines(
         pl->render_pass = vogl_from<VoglRenderPass>(ci.renderPass);
         pl->subpass = ci.subpass;
         pl->pairs = std::move(pairs);
+        pl->ubo_as_ssbo = tctx.ubo_as_ssbo;
         for (const auto& s : sources) pl->uses_push_constants |= s.uses_push_constants;
         fill_fixed_state(pl, ci);
         pl->vao = build_vao(pl, ci.pVertexInputState);
@@ -527,13 +639,13 @@ VkResult VKAPI_CALL vogl_CreateComputePipelines(
         auto* layout = vogl_from<VoglPipelineLayout>(ci.layout);
         std::vector<VoglTexPair> pairs;
         VoglTranslateContext tctx{layout, &dev->physical->caps, &pairs};
-        VoglStageSource src;
+        std::vector<VoglStageSource> csrc;
         std::string err, log;
-        if (!vogl_translate_stage(ci.stage, tctx, &src, &err)) {
-            vogl_log_warn("CreateComputePipelines: трансляция не удалась: %s", err.c_str());
+        if (!translate_pipeline(&ci.stage, 1, tctx, &pairs, &csrc, &err, "CreateComputePipelines")) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        VoglStageSource& src = csrc[0];
         GLuint program = vogl_link_program({src}, &log);
         if (!program) {
             vogl_log_warn("CreateComputePipelines: %s", log.c_str());
@@ -546,6 +658,7 @@ VkResult VKAPI_CALL vogl_CreateComputePipelines(
         pl->layout = layout;
         pl->pairs = std::move(pairs);
         pl->uses_push_constants = src.uses_push_constants;
+        pl->ubo_as_ssbo = tctx.ubo_as_ssbo;
         vogl_gl_check("CreateComputePipelines");
         pPipelines[n] = vogl_to<VkPipeline>(pl);
     }
